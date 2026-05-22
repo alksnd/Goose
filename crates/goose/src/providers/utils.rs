@@ -326,25 +326,46 @@ fn is_image_file(path: &Path) -> bool {
     false
 }
 
+/// Helper to clean quotes and backslash-escaped spaces from a path string
+pub(crate) fn clean_path(p: &str) -> String {
+    p.trim_matches(|c| c == '"' || c == '\'')
+        .replace("\\ ", " ")
+}
+
 /// Detect if a string contains a path to an image file
 pub fn detect_image_path(text: &str) -> Option<&str> {
     // Basic image file extension check
     let extensions = [".png", ".jpg", ".jpeg"];
 
-    // Find any word that ends with an image extension
-    for word in text.split_whitespace() {
-        if extensions
-            .iter()
-            .any(|ext| word.to_lowercase().ends_with(ext))
-        {
-            let path = Path::new(word);
-            // Check if it's an absolute path and file exists
-            if path.is_absolute() && path.is_file() {
-                // Verify it's actually an image file
-                if is_image_file(path) {
-                    return Some(word);
+    for ext in &extensions {
+        let mut start_idx = 0;
+        while let Some(suffix) = text.get(start_idx..) {
+            let Some(ext_idx) = suffix.to_lowercase().find(ext) else {
+                break;
+            };
+            let abs_ext_idx = start_idx + ext_idx;
+            let end_idx = abs_ext_idx + ext.len();
+
+            // Walk backwards from the extension, expanding the candidate
+            // until we find a substring that resolves to a real image file.
+            for i in (0..abs_ext_idx).rev() {
+                let Some(candidate) = text.get(i..end_idx) else {
+                    continue;
+                };
+
+                // Stop at line breaks — paths don't span newlines.
+                if candidate.starts_with('\n') || candidate.starts_with('\r') {
+                    break;
+                }
+
+                let cleaned = clean_path(candidate);
+                let path = Path::new(&cleaned);
+
+                if path.is_absolute() && path.is_file() && is_image_file(path) {
+                    return Some(candidate);
                 }
             }
+            start_idx = end_idx;
         }
     }
     None
@@ -352,7 +373,8 @@ pub fn detect_image_path(text: &str) -> Option<&str> {
 
 /// Convert a local image file to base64 encoded ImageContent
 pub fn load_image_file(path: &str) -> Result<ImageContent, ProviderError> {
-    let path = Path::new(path);
+    let cleaned = clean_path(path);
+    let path = Path::new(&cleaned);
 
     // Verify it's an image before proceeding
     if !is_image_file(path) {
@@ -707,6 +729,21 @@ mod tests {
         // Test with relative path (should not match)
         let text = "Here is a relative/path/image.png";
         assert_eq!(detect_image_path(text), None);
+
+        // Test with path containing spaces
+        let space_png_path = temp_dir.path().join("test image with spaces.png");
+        std::fs::write(&space_png_path, png_data).unwrap();
+        let space_png_path_str = space_png_path.to_str().unwrap();
+        let text_with_spaces = format!("Please look at this: {}", space_png_path_str);
+        assert_eq!(
+            detect_image_path(&text_with_spaces),
+            Some(space_png_path_str)
+        );
+
+        // Test with quoted path containing spaces
+        let text_with_quotes = format!("Please look at \"{}\" in the folder", space_png_path_str);
+        let matched = detect_image_path(&text_with_quotes).unwrap();
+        assert_eq!(clean_path(matched), space_png_path_str);
     }
 
     #[test]
