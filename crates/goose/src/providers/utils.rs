@@ -376,21 +376,19 @@ pub fn detect_image_path(text: &str) -> Option<&str> {
 
         // The extension has to actually terminate the path — otherwise we'd
         // happily match `.png` inside `photo.png.backup` and, if a sibling
-        // `photo.png` happened to exist, attach the wrong file. Treat any
-        // non-ASCII byte as filename continuation too (Unicode suffix like
-        // `foto.pngé`). A trailing `.` followed by punctuation is fine.
-        let bytes = text.as_bytes();
-        let continues_filename = match bytes.get(end_idx) {
+        // `photo.png` happened to exist, attach the wrong file. Unicode
+        // alphanumerics count as filename continuation (e.g. `foto.pngé`),
+        // but Unicode whitespace (NBSP, ideographic space) does not.
+        let continues_filename = match text.get(end_idx..).and_then(|s| s.chars().next()) {
             None => false,
-            Some(b) if !b.is_ascii() => true,
-            Some(b) if b.is_ascii_alphanumeric() => true,
             // `/` and `\` mean the .png is a directory component, not a
             // file: `/tmp/photo.png/thumbnail` references a longer path.
-            Some(b'_' | b'-' | b'/' | b'\\') => true,
-            Some(b'.') => bytes
-                .get(end_idx + 1)
-                .is_some_and(|c| !c.is_ascii() || c.is_ascii_alphanumeric()),
-            _ => false,
+            Some('_' | '-' | '/' | '\\') => true,
+            Some('.') => text
+                .get(end_idx + 1..)
+                .and_then(|s| s.chars().next())
+                .is_some_and(|c| c.is_alphanumeric()),
+            Some(c) => c.is_alphanumeric(),
         };
         if continues_filename {
             start_idx = end_idx;
@@ -413,7 +411,7 @@ pub fn detect_image_path(text: &str) -> Option<&str> {
             // this, we'd happily extract a tail like `/home/alice/photo.png`
             // out of a URL like `https://example.com/home/alice/photo.png`
             // and, if that local file existed, leak it to the model.
-            if i > 0 && extends_path_left(bytes[i - 1]) {
+            if extends_path_left(text, i) {
                 continue;
             }
 
@@ -428,15 +426,18 @@ pub fn detect_image_path(text: &str) -> Option<&str> {
     }
 }
 
-/// True when the byte immediately before a candidate path would visually
-/// glue onto the path — meaning the candidate isn't actually at a path
-/// boundary in the source text. Non-ASCII bytes are conservatively treated
-/// as gluing (they could be part of a Unicode identifier or filename).
-fn extends_path_left(b: u8) -> bool {
-    if !b.is_ascii() {
-        return true;
+/// True when the character immediately before `i` in `text` would visually
+/// glue onto a path starting at `i`, meaning the candidate isn't actually
+/// at a path boundary. Unicode whitespace counts as a boundary; Unicode
+/// alphanumerics count as gluing.
+fn extends_path_left(text: &str, i: usize) -> bool {
+    if i == 0 {
+        return false;
     }
-    b.is_ascii_alphanumeric() || matches!(b, b'/' | b'\\' | b'.' | b'-' | b'_' | b'~' | b':')
+    let Some((_, c)) = text.get(..i).and_then(|s| s.char_indices().next_back()) else {
+        return false;
+    };
+    c.is_alphanumeric() || matches!(c, '/' | '\\' | '.' | '-' | '_' | '~' | ':')
 }
 
 /// Convert a local image file to base64 encoded ImageContent
@@ -863,6 +864,16 @@ mod tests {
         // truncated `…/foo.png` exists, we must not attach it.
         let text_deeper = format!("see {}/thumbnail", png_path_str);
         assert_eq!(detect_image_path(&text_deeper), None);
+
+        // Unicode whitespace before the path (ideographic space U+3000)
+        // is a valid left boundary.
+        let text_ideo_prefix = format!("\u{3000}{}", png_path_str);
+        assert_eq!(detect_image_path(&text_ideo_prefix), Some(png_path_str));
+
+        // Unicode whitespace after the extension (non-breaking space U+00A0)
+        // is a valid right terminator.
+        let text_nbsp_suffix = format!("see {}\u{00A0}please describe", png_path_str);
+        assert_eq!(detect_image_path(&text_nbsp_suffix), Some(png_path_str));
     }
 
     #[test]
