@@ -339,6 +339,13 @@ fn is_image_file(path: &Path) -> bool {
 /// garbage before a `.png` at O(n) instead of O(n^2).
 const MAX_PATH_LEN: usize = 4096;
 
+/// Filesystem-probe budget across one `detect_image_path` call. Each call
+/// to `is_file` / `is_image_file` is a syscall, and a malicious prompt
+/// crammed with `/.../foo.png` patterns could otherwise rack up thousands
+/// of them. 256 is generous for legitimate prompts and bounds the worst
+/// case to roughly a millisecond of stat work.
+const MAX_FS_PROBES: usize = 256;
+
 /// Strip surrounding ASCII quotes and undo backslash-escaped spaces.
 /// Returns the input as a borrow when no cleaning is needed — this matters
 /// because the backward-scan loop calls this on every candidate.
@@ -400,6 +407,7 @@ fn match_image_extension(bytes: &[u8], i: usize) -> Option<usize> {
 pub fn detect_image_path(text: &str) -> Option<&str> {
     let bytes = text.as_bytes();
     let mut i = 0;
+    let mut fs_probes = 0usize;
     while i < bytes.len() {
         let Some(ext_len) = match_image_extension(bytes, i) else {
             i += 1;
@@ -451,7 +459,16 @@ pub fn detect_image_path(text: &str) -> Option<&str> {
 
             let cleaned = clean_path(candidate);
             let path = Path::new(cleaned.as_ref());
-            if path.is_absolute() && path.is_file() && is_image_file(path) {
+            if !path.is_absolute() {
+                continue;
+            }
+            // Bound filesystem syscalls so a hostile prompt can't make
+            // the function do thousands of stat()s.
+            fs_probes += 1;
+            if fs_probes > MAX_FS_PROBES {
+                return None;
+            }
+            if path.is_file() && is_image_file(path) {
                 return Some(candidate);
             }
         }
@@ -476,22 +493,35 @@ fn extends_path_left(text: &str, i: usize) -> bool {
 
 /// Convert a local image file to base64-encoded ImageContent.
 ///
-/// Reads the file exactly once and validates its magic bytes from the same
-/// buffer it base64-encodes. This eliminates a TOCTOU between a separate
-/// magic-byte check and the content read where a swapped symlink could
-/// substitute an unrelated file.
+/// Opens the file *once*, sniffs the magic bytes from that handle, then
+/// reads the rest of the bytes from the same handle. This is stronger than
+/// "read everything then validate":
+///   - **TOCTOU**: a symlink swap between `detect_image_path` and us cannot
+///     substitute the file, because once we have the handle the
+///     filesystem name no longer matters.
+///   - **Memory**: a multi-gigabyte non-image is rejected after 8 bytes
+///     instead of after the whole file is pulled into RAM.
 pub fn load_image_file(path: &str) -> Result<ImageContent, ProviderError> {
     let cleaned = clean_path(path);
     let path_ref = Path::new(cleaned.as_ref());
 
-    let bytes = std::fs::read(path_ref)
-        .map_err(|e| ProviderError::RequestFailed(format!("Failed to read image file: {}", e)))?;
+    let mut file = std::fs::File::open(path_ref)
+        .map_err(|e| ProviderError::RequestFailed(format!("Failed to open image file: {}", e)))?;
 
-    if !is_image_bytes(&bytes) {
+    let mut header = [0u8; 8];
+    let header_n = file
+        .read(&mut header)
+        .map_err(|e| ProviderError::RequestFailed(format!("Failed to read image header: {}", e)))?;
+    if !is_image_bytes(&header[..header_n]) {
         return Err(ProviderError::RequestFailed(
             "File is not a valid image".to_string(),
         ));
     }
+
+    let mut bytes = Vec::with_capacity(header_n + 64 * 1024);
+    bytes.extend_from_slice(&header[..header_n]);
+    file.read_to_end(&mut bytes)
+        .map_err(|e| ProviderError::RequestFailed(format!("Failed to read image file: {}", e)))?;
 
     let mime_type = match path_ref.extension().and_then(|e| e.to_str()) {
         Some(ext) => match ext.to_lowercase().as_str() {
