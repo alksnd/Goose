@@ -374,6 +374,24 @@ pub fn detect_image_path(text: &str) -> Option<&str> {
             continue;
         }
 
+        // The extension has to actually terminate the path — otherwise we'd
+        // happily match `.png` inside `photo.png.backup` and, if a sibling
+        // `photo.png` happened to exist, attach the wrong file. A trailing
+        // `.` followed by non-word characters (sentence punctuation) is fine.
+        let bytes = text.as_bytes();
+        let continues_filename = match bytes.get(end_idx) {
+            Some(b) if b.is_ascii_alphanumeric() => true,
+            Some(b'_' | b'-') => true,
+            Some(b'.') => bytes
+                .get(end_idx + 1)
+                .is_some_and(|c| c.is_ascii_alphanumeric()),
+            _ => false,
+        };
+        if continues_filename {
+            start_idx = end_idx;
+            continue;
+        }
+
         // Walk backwards from the extension, expanding the candidate
         // until we find a substring that resolves to a real image file.
         for i in (0..abs_ext_idx).rev() {
@@ -791,6 +809,20 @@ mod tests {
         let earlier_jpg_str = earlier_jpg.to_str().unwrap();
         let text_two = format!("first {} then {}", earlier_jpg_str, png_path_str);
         assert_eq!(detect_image_path(&text_two), Some(earlier_jpg_str));
+
+        // The extension must terminate the filename. A prompt mentioning
+        // `photo.png.backup` should not attach a sibling `photo.png` that
+        // happens to exist on disk.
+        let sibling_png = temp_dir.path().join("sibling.png");
+        std::fs::write(&sibling_png, png_data).unwrap();
+        let backup_path = temp_dir.path().join("sibling.png.backup");
+        std::fs::write(&backup_path, png_data).unwrap();
+        let text_backup = format!("file at {}", backup_path.to_str().unwrap());
+        assert_eq!(detect_image_path(&text_backup), None);
+
+        // Trailing punctuation after the extension is fine.
+        let text_trailing = format!("see {}.", png_path_str);
+        assert_eq!(detect_image_path(&text_trailing), Some(png_path_str));
     }
 
     #[test]
