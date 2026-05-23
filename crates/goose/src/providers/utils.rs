@@ -430,17 +430,18 @@ pub fn detect_image_path(text: &str) -> Option<&str> {
             continue;
         }
 
-        // Backward walk, bounded by PATH_MAX so a giant prompt can't push
-        // this into O(n^2). We don't expect a real absolute path to be
-        // longer than this.
+        // Forward walk, smallest j first, so we test the longest candidate
+        // first. The first valid (absolute + on-disk image + at a real left
+        // boundary) candidate wins. This rules out a shorter absolute path
+        // tail being chosen when the prompt actually references a longer
+        // path that wraps it (e.g. `/workspace/x/tmp/photo.png` containing
+        // `/tmp/photo.png`). Bounded by `MAX_PATH_LEN` so a giant prompt
+        // can't push this into O(n^2).
         let scan_floor = abs_ext_idx.saturating_sub(MAX_PATH_LEN);
-        for j in (scan_floor..abs_ext_idx).rev() {
+        for j in scan_floor..abs_ext_idx {
             let Some(candidate) = text.get(j..end_idx) else {
                 continue;
             };
-            if candidate.starts_with('\n') || candidate.starts_with('\r') {
-                break;
-            }
 
             // Left boundary: don't pull a tail like `/home/alice/photo.png`
             // out of a URL like `https://example.com/home/alice/photo.png`.
@@ -926,6 +927,20 @@ mod tests {
         // character a `/`, which now correctly glues — no extraction.
         let file_uri = format!("file://{}", png_path_str);
         assert_eq!(detect_image_path(&file_uri), None);
+
+        // A longer path that contains a shorter `…/photo.png` as a
+        // text substring must not have the short tail returned.
+        // Forward iteration prefers the longest candidate; the boundary
+        // check independently rejects the wrapped suffix.
+        let nested_outer = temp_dir
+            .path()
+            .join("wrap")
+            .join("inner_dir")
+            .join("photo.png");
+        std::fs::create_dir_all(nested_outer.parent().unwrap()).unwrap();
+        std::fs::write(&nested_outer, png_data).unwrap();
+        let nested_outer_str = nested_outer.to_str().unwrap();
+        assert_eq!(detect_image_path(nested_outer_str), Some(nested_outer_str));
 
         // Filename characters not in the punctuation allow-list (@, ~, +,
         // %, etc.) must NOT terminate the extension. `.png@2x` is a
