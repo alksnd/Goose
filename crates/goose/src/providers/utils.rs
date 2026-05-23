@@ -927,6 +927,16 @@ mod tests {
         let file_uri = format!("file://{}", png_path_str);
         assert_eq!(detect_image_path(&file_uri), None);
 
+        // Filename characters not in the punctuation allow-list (@, ~, +,
+        // %, etc.) must NOT terminate the extension. `.png@2x` is a
+        // distinct file from `.png`, and Codex flagged this as a leak path.
+        let text_at2x = format!("see {}@2x in the assets folder", png_path_str);
+        assert_eq!(detect_image_path(&text_at2x), None);
+        let text_tilde = format!("see {}~", png_path_str);
+        assert_eq!(detect_image_path(&text_tilde), None);
+        let text_plus = format!("see {}+thumb", png_path_str);
+        assert_eq!(detect_image_path(&text_plus), None);
+
         // load_image_file with a backslash-escaped path (what macOS Finder
         // inserts when a file with spaces is dragged into a terminal).
         let escaped = space_png_path_str.replace(' ', "\\ ");
