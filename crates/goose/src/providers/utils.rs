@@ -351,41 +351,50 @@ fn find_ascii_ci(haystack: &str, needle: &str, start: usize) -> Option<usize> {
 pub fn detect_image_path(text: &str) -> Option<&str> {
     let extensions = [".png", ".jpg", ".jpeg"];
 
-    for ext in &extensions {
-        let mut start_idx = 0;
-        while let Some(abs_ext_idx) = find_ascii_ci(text, ext, start_idx) {
-            let end_idx = abs_ext_idx + ext.len();
-
-            // The needle is ASCII, so a match implies these are char boundaries;
-            // guard anyway in case the extension constant ever changes.
-            if !text.is_char_boundary(abs_ext_idx) || !text.is_char_boundary(end_idx) {
-                start_idx = abs_ext_idx + 1;
-                continue;
-            }
-
-            // Walk backwards from the extension, expanding the candidate
-            // until we find a substring that resolves to a real image file.
-            for i in (0..abs_ext_idx).rev() {
-                let Some(candidate) = text.get(i..end_idx) else {
-                    continue;
-                };
-
-                // Stop at line breaks — paths don't span newlines.
-                if candidate.starts_with('\n') || candidate.starts_with('\r') {
-                    break;
-                }
-
-                let cleaned = clean_path(candidate);
-                let path = Path::new(&cleaned);
-
-                if path.is_absolute() && path.is_file() && is_image_file(path) {
-                    return Some(candidate);
+    // Walk the text in order, taking the earliest extension match regardless
+    // of which extension it is. This preserves "first path wins" semantics
+    // for prompts that mention multiple image paths.
+    let mut start_idx = 0;
+    loop {
+        let mut earliest: Option<(usize, usize)> = None;
+        for ext in &extensions {
+            if let Some(pos) = find_ascii_ci(text, ext, start_idx) {
+                if earliest.is_none_or(|(p, _)| pos < p) {
+                    earliest = Some((pos, ext.len()));
                 }
             }
-            start_idx = end_idx;
         }
+        let (abs_ext_idx, ext_len) = earliest?;
+        let end_idx = abs_ext_idx + ext_len;
+
+        // Needles are ASCII, so a match implies these are char boundaries;
+        // guard anyway in case the extension constants ever change.
+        if !text.is_char_boundary(abs_ext_idx) || !text.is_char_boundary(end_idx) {
+            start_idx = abs_ext_idx + 1;
+            continue;
+        }
+
+        // Walk backwards from the extension, expanding the candidate
+        // until we find a substring that resolves to a real image file.
+        for i in (0..abs_ext_idx).rev() {
+            let Some(candidate) = text.get(i..end_idx) else {
+                continue;
+            };
+
+            // Stop at line breaks — paths don't span newlines.
+            if candidate.starts_with('\n') || candidate.starts_with('\r') {
+                break;
+            }
+
+            let cleaned = clean_path(candidate);
+            let path = Path::new(&cleaned);
+
+            if path.is_absolute() && path.is_file() && is_image_file(path) {
+                return Some(candidate);
+            }
+        }
+        start_idx = end_idx;
     }
-    None
 }
 
 /// Convert a local image file to base64 encoded ImageContent
@@ -774,6 +783,14 @@ mod tests {
         let upper_png_path_str = upper_png_path.to_str().unwrap();
         let text_upper = format!("see {}", upper_png_path_str);
         assert_eq!(detect_image_path(&text_upper), Some(upper_png_path_str));
+
+        // Multiple images of different types — earliest by text position wins.
+        let jpg_data = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46];
+        let earlier_jpg = temp_dir.path().join("earlier.jpg");
+        std::fs::write(&earlier_jpg, jpg_data).unwrap();
+        let earlier_jpg_str = earlier_jpg.to_str().unwrap();
+        let text_two = format!("first {} then {}", earlier_jpg_str, png_path_str);
+        assert_eq!(detect_image_path(&text_two), Some(earlier_jpg_str));
     }
 
     #[test]
