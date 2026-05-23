@@ -376,15 +376,18 @@ pub fn detect_image_path(text: &str) -> Option<&str> {
 
         // The extension has to actually terminate the path — otherwise we'd
         // happily match `.png` inside `photo.png.backup` and, if a sibling
-        // `photo.png` happened to exist, attach the wrong file. A trailing
-        // `.` followed by non-word characters (sentence punctuation) is fine.
+        // `photo.png` happened to exist, attach the wrong file. Treat any
+        // non-ASCII byte as filename continuation too (Unicode suffix like
+        // `foto.pngé`). A trailing `.` followed by punctuation is fine.
         let bytes = text.as_bytes();
         let continues_filename = match bytes.get(end_idx) {
+            None => false,
+            Some(b) if !b.is_ascii() => true,
             Some(b) if b.is_ascii_alphanumeric() => true,
             Some(b'_' | b'-') => true,
             Some(b'.') => bytes
                 .get(end_idx + 1)
-                .is_some_and(|c| c.is_ascii_alphanumeric()),
+                .is_some_and(|c| !c.is_ascii() || c.is_ascii_alphanumeric()),
             _ => false,
         };
         if continues_filename {
@@ -404,6 +407,14 @@ pub fn detect_image_path(text: &str) -> Option<&str> {
                 break;
             }
 
+            // The candidate has to start at a real path boundary. Without
+            // this, we'd happily extract a tail like `/home/alice/photo.png`
+            // out of a URL like `https://example.com/home/alice/photo.png`
+            // and, if that local file existed, leak it to the model.
+            if i > 0 && extends_path_left(bytes[i - 1]) {
+                continue;
+            }
+
             let cleaned = clean_path(candidate);
             let path = Path::new(&cleaned);
 
@@ -413,6 +424,17 @@ pub fn detect_image_path(text: &str) -> Option<&str> {
         }
         start_idx = end_idx;
     }
+}
+
+/// True when the byte immediately before a candidate path would visually
+/// glue onto the path — meaning the candidate isn't actually at a path
+/// boundary in the source text. Non-ASCII bytes are conservatively treated
+/// as gluing (they could be part of a Unicode identifier or filename).
+fn extends_path_left(b: u8) -> bool {
+    if !b.is_ascii() {
+        return true;
+    }
+    b.is_ascii_alphanumeric() || matches!(b, b'/' | b'\\' | b'.' | b'-' | b'_' | b'~' | b':')
 }
 
 /// Convert a local image file to base64 encoded ImageContent
@@ -823,6 +845,16 @@ mod tests {
         // Trailing punctuation after the extension is fine.
         let text_trailing = format!("see {}.", png_path_str);
         assert_eq!(detect_image_path(&text_trailing), Some(png_path_str));
+
+        // A URL that happens to contain the absolute path tail of a real
+        // local file must not be treated as a reference to that file.
+        let url_text = format!("https://example.com{}", png_path_str);
+        assert_eq!(detect_image_path(&url_text), None);
+
+        // Non-ASCII suffix on the filename (e.g. `foto.pngé`) must not
+        // truncate to a shorter sibling `foto.png` that exists on disk.
+        let text_unicode_suffix = format!("see {}é", png_path_str);
+        assert_eq!(detect_image_path(&text_unicode_suffix), None);
     }
 
     #[test]
