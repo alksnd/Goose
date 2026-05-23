@@ -384,7 +384,9 @@ pub fn detect_image_path(text: &str) -> Option<&str> {
             None => false,
             Some(b) if !b.is_ascii() => true,
             Some(b) if b.is_ascii_alphanumeric() => true,
-            Some(b'_' | b'-') => true,
+            // `/` and `\` mean the .png is a directory component, not a
+            // file: `/tmp/photo.png/thumbnail` references a longer path.
+            Some(b'_' | b'-' | b'/' | b'\\') => true,
             Some(b'.') => bytes
                 .get(end_idx + 1)
                 .is_some_and(|c| !c.is_ascii() || c.is_ascii_alphanumeric()),
@@ -855,6 +857,12 @@ mod tests {
         // truncate to a shorter sibling `foto.png` that exists on disk.
         let text_unicode_suffix = format!("see {}é", png_path_str);
         assert_eq!(detect_image_path(&text_unicode_suffix), None);
+
+        // A `/` after the extension means the .png is a directory
+        // segment in a longer route, not a file reference. Even if the
+        // truncated `…/foo.png` exists, we must not attach it.
+        let text_deeper = format!("see {}/thumbnail", png_path_str);
+        assert_eq!(detect_image_path(&text_deeper), None);
     }
 
     #[test]
