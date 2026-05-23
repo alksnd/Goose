@@ -332,19 +332,36 @@ pub(crate) fn clean_path(p: &str) -> String {
         .replace("\\ ", " ")
 }
 
+/// ASCII case-insensitive substring search.
+///
+/// Extensions like `.png`/`.jpg`/`.jpeg` are pure ASCII, so we can scan the
+/// original byte buffer directly. This is what we want — `str::to_lowercase`
+/// can change byte length (e.g. `İ` → `i\u{307}`), which would invalidate any
+/// index we computed against the lowercased copy when applied to the original.
+fn find_ascii_ci(haystack: &str, needle: &str, start: usize) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || start > hb.len() || hb.len() - start < nb.len() {
+        return None;
+    }
+    (start..=hb.len() - nb.len()).find(|&i| hb[i..i + nb.len()].eq_ignore_ascii_case(nb))
+}
+
 /// Detect if a string contains a path to an image file
 pub fn detect_image_path(text: &str) -> Option<&str> {
-    // Basic image file extension check
     let extensions = [".png", ".jpg", ".jpeg"];
 
     for ext in &extensions {
         let mut start_idx = 0;
-        while let Some(suffix) = text.get(start_idx..) {
-            let Some(ext_idx) = suffix.to_lowercase().find(ext) else {
-                break;
-            };
-            let abs_ext_idx = start_idx + ext_idx;
+        while let Some(abs_ext_idx) = find_ascii_ci(text, ext, start_idx) {
             let end_idx = abs_ext_idx + ext.len();
+
+            // The needle is ASCII, so a match implies these are char boundaries;
+            // guard anyway in case the extension constant ever changes.
+            if !text.is_char_boundary(abs_ext_idx) || !text.is_char_boundary(end_idx) {
+                start_idx = abs_ext_idx + 1;
+                continue;
+            }
 
             // Walk backwards from the extension, expanding the candidate
             // until we find a substring that resolves to a real image file.
@@ -744,6 +761,19 @@ mod tests {
         let text_with_quotes = format!("Please look at \"{}\" in the folder", space_png_path_str);
         let matched = detect_image_path(&text_with_quotes).unwrap();
         assert_eq!(clean_path(matched), space_png_path_str);
+
+        // Unicode prefix whose lowercase form has a different byte length
+        // (Turkish capital İ → "i\u{307}"). The match must still index back
+        // into the original `text`, not a lowercased copy.
+        let text_with_unicode = format!("İstanbul photo: {}", png_path_str);
+        assert_eq!(detect_image_path(&text_with_unicode), Some(png_path_str));
+
+        // Uppercase extension should still match
+        let upper_png_path = temp_dir.path().join("upper.PNG");
+        std::fs::write(&upper_png_path, png_data).unwrap();
+        let upper_png_path_str = upper_png_path.to_str().unwrap();
+        let text_upper = format!("see {}", upper_png_path_str);
+        assert_eq!(detect_image_path(&text_upper), Some(upper_png_path_str));
     }
 
     #[test]
