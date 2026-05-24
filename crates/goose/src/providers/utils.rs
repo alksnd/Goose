@@ -336,15 +336,11 @@ fn is_image_file(path: &Path) -> bool {
 
 /// Real paths don't exceed PATH_MAX (1024 on macOS, 4096 on Linux). Bounding
 /// the backward scan caps the worst case of a multi-megabyte prompt with
-/// garbage before a `.png` at O(n) instead of O(n^2).
+/// garbage before a `.png` at O(n) instead of O(n^2). This is also the
+/// structural bound on per-match filesystem probes — only `/`-prefixed
+/// candidates trigger `is_file`, so the syscall count per match is
+/// bounded by `MAX_PATH_LEN`.
 const MAX_PATH_LEN: usize = 4096;
-
-/// Filesystem-probe budget across one `detect_image_path` call. Each call
-/// to `is_file` / `is_image_file` is a syscall, and a malicious prompt
-/// crammed with `/.../foo.png` patterns could otherwise rack up thousands
-/// of them. 256 is generous for legitimate prompts and bounds the worst
-/// case to roughly a millisecond of stat work.
-const MAX_FS_PROBES: usize = 256;
 
 /// Strip surrounding ASCII quotes and undo backslash-escaped spaces.
 /// Returns the input as a borrow when no cleaning is needed — this matters
@@ -407,7 +403,6 @@ fn match_image_extension(bytes: &[u8], i: usize) -> Option<usize> {
 pub fn detect_image_path(text: &str) -> Option<&str> {
     let bytes = text.as_bytes();
     let mut i = 0;
-    let mut fs_probes = 0usize;
     while i < bytes.len() {
         let Some(ext_len) = match_image_extension(bytes, i) else {
             i += 1;
@@ -443,8 +438,9 @@ pub fn detect_image_path(text: &str) -> Option<&str> {
         // boundary) candidate wins. This rules out a shorter absolute path
         // tail being chosen when the prompt actually references a longer
         // path that wraps it (e.g. `/workspace/x/tmp/photo.png` containing
-        // `/tmp/photo.png`). Bounded by `MAX_PATH_LEN` so a giant prompt
-        // can't push this into O(n^2).
+        // `/tmp/photo.png`). Bounded by `MAX_PATH_LEN`, which also bounds
+        // the per-match syscall count since only `/`-prefixed candidates
+        // hit the filesystem.
         let scan_floor = abs_ext_idx.saturating_sub(MAX_PATH_LEN);
         for j in scan_floor..abs_ext_idx {
             let Some(candidate) = text.get(j..end_idx) else {
@@ -459,16 +455,7 @@ pub fn detect_image_path(text: &str) -> Option<&str> {
 
             let cleaned = clean_path(candidate);
             let path = Path::new(cleaned.as_ref());
-            if !path.is_absolute() {
-                continue;
-            }
-            // Bound filesystem syscalls so a hostile prompt can't make
-            // the function do thousands of stat()s.
-            fs_probes += 1;
-            if fs_probes > MAX_FS_PROBES {
-                return None;
-            }
-            if path.is_file() && is_image_file(path) {
+            if path.is_absolute() && path.is_file() && is_image_file(path) {
                 return Some(candidate);
             }
         }
@@ -1002,12 +989,23 @@ mod tests {
         assert!(bad.is_err());
 
         // Functional smoke against a multi-megabyte prefix. The MAX_PATH_LEN
-        // bound on the backward walk and the MAX_FS_PROBES syscall cap are
-        // what actually keep this from being O(n^2); we don't assert a
-        // wall-clock budget here because CI runners vary.
+        // bound on the backward walk keeps this from being O(n^2); we don't
+        // assert a wall-clock budget here because CI runners vary.
         let huge_prefix = " ".repeat(1_000_000);
         let huge_text = format!("{}{}", huge_prefix, png_path_str);
         assert_eq!(detect_image_path(&huge_text), Some(png_path_str));
+
+        // detect_image_path must keep scanning past earlier non-existent
+        // .png matches and find the real one. Each fake is a short
+        // absolute path that fails `is_file`; the function must NOT exit
+        // on the first failure (a previous global syscall-cap variant
+        // would have done so).
+        let fakes: String = (0..100)
+            .map(|i| format!("/no_{}.png", i))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let many_fakes_text = format!("{} {}", fakes, png_path_str);
+        assert_eq!(detect_image_path(&many_fakes_text), Some(png_path_str));
     }
 
     #[test]
