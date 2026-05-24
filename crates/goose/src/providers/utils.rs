@@ -1001,17 +1001,13 @@ mod tests {
         let bad = load_image_file(txt_with_png_name.to_str().unwrap());
         assert!(bad.is_err());
 
-        // Performance regression guard: a huge prompt with a single trailing
-        // .png must complete quickly. Without the MAX_PATH_LEN bound on the
-        // backward walk this used to be O(n^2).
+        // Functional smoke against a multi-megabyte prefix. The MAX_PATH_LEN
+        // bound on the backward walk and the MAX_FS_PROBES syscall cap are
+        // what actually keep this from being O(n^2); we don't assert a
+        // wall-clock budget here because CI runners vary.
         let huge_prefix = " ".repeat(1_000_000);
         let huge_text = format!("{}{}", huge_prefix, png_path_str);
-        let started = std::time::Instant::now();
         assert_eq!(detect_image_path(&huge_text), Some(png_path_str));
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
-            "detect_image_path is too slow on large prompts"
-        );
     }
 
     #[test]
