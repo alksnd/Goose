@@ -8,7 +8,7 @@ use opentelemetry_sdk::resource::{EnvResourceDetector, TelemetryResourceDetector
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use opentelemetry_sdk::Resource;
 use std::env;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tracing::{Level, Metadata};
 use tracing_opentelemetry::{MetricsLayer, OpenTelemetryLayer};
 use tracing_subscriber::filter::FilterFn;
@@ -43,6 +43,144 @@ fn warn_grpc_protocol_skipped_once() {
              to re-enable export."
         );
     });
+}
+
+/// Dedicated single-thread Tokio runtime for OTLP HTTP export.
+///
+/// `BatchSpanProcessor`, `BatchLogProcessor`, and `PeriodicReader` all
+/// spawn raw `std::thread`s with no Tokio reactor. The async reqwest HTTP
+/// client calls `tokio::time::sleep` during export, which panics without a
+/// reactor. We drive every OTLP export call through this runtime so the
+/// reqwest futures always have a live Tokio handle.
+static OTEL_RT: Mutex<Option<Arc<tokio::runtime::Runtime>>> = Mutex::new(None);
+
+fn get_or_create_otel_rt() -> OtlpResult<Arc<tokio::runtime::Runtime>> {
+    let mut guard = OTEL_RT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rt) = guard.as_ref() {
+        return Ok(Arc::clone(rt));
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let rt = Arc::new(rt);
+    *guard = Some(Arc::clone(&rt));
+    Ok(rt)
+}
+
+/// Wraps an OTLP `SpanExporter` so that each `export` call is driven inside
+/// a dedicated Tokio runtime. Required because `BatchSpanProcessor` runs in
+/// a raw `std::thread` with no Tokio reactor.
+#[derive(Debug)]
+struct TokioSpanExporter {
+    inner: opentelemetry_otlp::SpanExporter,
+    rt: Arc<tokio::runtime::Runtime>,
+}
+
+impl opentelemetry_sdk::export::trace::SpanExporter for TokioSpanExporter {
+    async fn export(
+        &mut self,
+        batch: Vec<opentelemetry_sdk::export::trace::SpanData>,
+    ) -> opentelemetry_sdk::error::OtelSdkResult {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.inner.export(batch).await
+        } else {
+            self.rt.block_on(self.inner.export(batch))
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.inner.shutdown();
+    }
+
+    async fn force_flush(&mut self) -> opentelemetry_sdk::error::OtelSdkResult {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.inner.force_flush().await
+        } else {
+            self.rt.block_on(self.inner.force_flush())
+        }
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(resource);
+    }
+}
+
+/// Wraps an OTLP `LogExporter` so that each export runs inside a dedicated
+/// Tokio runtime for the same reason as `TokioSpanExporter`.
+#[derive(Debug)]
+struct TokioLogExporter {
+    inner: opentelemetry_otlp::LogExporter,
+    rt: Arc<tokio::runtime::Runtime>,
+}
+
+impl opentelemetry_sdk::logs::LogExporter for TokioLogExporter {
+    async fn export(
+        &mut self,
+        batch: opentelemetry_sdk::logs::LogBatch<'_>,
+    ) -> opentelemetry_sdk::error::OtelSdkResult {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.inner.export(batch).await
+        } else {
+            self.rt.block_on(self.inner.export(batch))
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.inner.shutdown();
+    }
+
+    async fn force_flush(&mut self) -> opentelemetry_sdk::error::OtelSdkResult {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.inner.force_flush().await
+        } else {
+            self.rt.block_on(self.inner.force_flush())
+        }
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(resource);
+    }
+}
+
+/// Wraps an OTLP `MetricExporter` so that periodic export runs inside a
+/// dedicated Tokio runtime for the same reason as `TokioSpanExporter`.
+#[derive(Debug)]
+struct TokioMetricExporter {
+    inner: opentelemetry_otlp::MetricExporter,
+    rt: Arc<tokio::runtime::Runtime>,
+}
+
+impl opentelemetry_sdk::metrics::exporter::PushMetricExporter for TokioMetricExporter {
+    async fn export(
+        &self,
+        metrics: &mut opentelemetry_sdk::metrics::data::ResourceMetrics,
+    ) -> opentelemetry_sdk::error::OtelSdkResult {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.inner.export(metrics).await
+        } else {
+            self.rt.block_on(self.inner.export(metrics))
+        }
+    }
+
+    async fn force_flush(&self) -> opentelemetry_sdk::error::OtelSdkResult {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.inner.force_flush().await
+        } else {
+            self.rt.block_on(self.inner.force_flush())
+        }
+    }
+
+    async fn shutdown(&self) -> opentelemetry_sdk::error::OtelSdkResult {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.inner.shutdown().await
+        } else {
+            self.rt.block_on(self.inner.shutdown())
+        }
+    }
+
+    fn temporality(&self) -> Temporality {
+        self.inner.temporality()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -202,9 +340,13 @@ fn create_otlp_tracing_layer() -> OtlpResult<OtlpTracingLayer> {
                 warn_grpc_protocol_skipped_once();
                 return Err("OTLP traces protocol is grpc but goose was built without grpc-tonic; skipping traces exporter".into());
             }
-            let exporter = opentelemetry_otlp::SpanExporter::builder()
-                .with_http()
-                .build()?;
+            let rt = get_or_create_otel_rt()?;
+            let exporter = TokioSpanExporter {
+                inner: opentelemetry_otlp::SpanExporter::builder()
+                    .with_http()
+                    .build()?,
+                rt,
+            };
             SdkTracerProvider::builder()
                 .with_batch_exporter(exporter)
                 .with_resource(resource)
@@ -250,10 +392,14 @@ fn create_otlp_metrics_layer() -> OtlpResult<OtlpMetricsLayer> {
                 warn_grpc_protocol_skipped_once();
                 return Err("OTLP metrics protocol is grpc but goose was built without grpc-tonic; skipping metrics exporter".into());
             }
-            let exporter = opentelemetry_otlp::MetricExporter::builder()
-                .with_http()
-                .with_temporality(temporality_preference())
-                .build()?;
+            let rt = get_or_create_otel_rt()?;
+            let exporter = TokioMetricExporter {
+                inner: opentelemetry_otlp::MetricExporter::builder()
+                    .with_http()
+                    .with_temporality(temporality_preference())
+                    .build()?,
+                rt,
+            };
             SdkMeterProvider::builder()
                 .with_resource(resource)
                 .with_periodic_exporter(exporter)
@@ -285,9 +431,13 @@ fn create_otlp_logs_layer() -> OtlpResult<OtlpLogsLayer> {
                 warn_grpc_protocol_skipped_once();
                 return Err("OTLP logs protocol is grpc but goose was built without grpc-tonic; skipping logs exporter".into());
             }
-            let exporter = opentelemetry_otlp::LogExporter::builder()
-                .with_http()
-                .build()?;
+            let rt = get_or_create_otel_rt()?;
+            let exporter = TokioLogExporter {
+                inner: opentelemetry_otlp::LogExporter::builder()
+                    .with_http()
+                    .build()?,
+                rt,
+            };
             SdkLoggerProvider::builder()
                 .with_batch_exporter(exporter)
                 .with_resource(resource)
@@ -455,6 +605,8 @@ pub fn shutdown_otlp() {
             tracing::warn!("OTLP logger provider shutdown error: {e}");
         }
     }
+
+    OTEL_RT.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
 
 #[cfg(test)]
@@ -590,6 +742,25 @@ mod tests {
             ("OTEL_TRACES_EXPORTER", exporter),
             ("OTEL_METRICS_EXPORTER", exporter),
             ("OTEL_LOGS_EXPORTER", exporter),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318"),
+        ]);
+        assert!(create_otlp_tracing_layer().is_ok());
+        assert!(create_otlp_metrics_layer().is_ok());
+        assert!(create_otlp_logs_layer().is_ok());
+        shutdown_otlp();
+    }
+
+    /// Verify that OTLP layers initialize without panicking even when no
+    /// Tokio runtime is active on the calling thread. This is the scenario
+    /// that triggered the "no reactor running" panic: `BatchSpanProcessor`
+    /// spawns a raw `std::thread`, and the async reqwest client inside the
+    /// exporter calls `tokio::time::sleep`, which requires a reactor.
+    #[test]
+    fn test_otlp_layers_ok_without_tokio_context() {
+        let _env = clear_otel_env(&[
+            ("OTEL_TRACES_EXPORTER", "otlp"),
+            ("OTEL_METRICS_EXPORTER", "otlp"),
+            ("OTEL_LOGS_EXPORTER", "otlp"),
             ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318"),
         ]);
         assert!(create_otlp_tracing_layer().is_ok());
