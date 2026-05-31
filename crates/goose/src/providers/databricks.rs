@@ -666,12 +666,15 @@ impl Provider for DatabricksProvider {
                 model_config
             };
 
+            let is_subagent =
+                crate::session::session_manager::SessionManager::is_subagent(session_id).await;
             let mut payload = create_request(
                 request_model_config,
                 system,
                 messages,
                 tools,
                 &self.image_format,
+                is_subagent,
             )?;
             payload
                 .as_object_mut()
