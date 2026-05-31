@@ -899,6 +899,7 @@ const createChat = async (app: App, options: CreateChatOptions = {}) => {
           recipeParameters: recipeParameters,
           scheduledJobId: scheduledJobId,
           SECURITY_ML_MODEL_MAPPING: process.env.SECURITY_ML_MODEL_MAPPING,
+          GOOSE_USE_24H_CLOCK: settings.use24HourClock,
         }),
       ],
       partition: 'persist:goose',
