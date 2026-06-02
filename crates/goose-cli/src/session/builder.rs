@@ -85,6 +85,8 @@ pub struct SessionBuilderConfig {
     pub fork: bool,
     /// Whether to run without a session file
     pub no_session: bool,
+    /// Display name for a hidden session when `no_session` is true.
+    pub hidden_session_name: Option<String>,
     /// List of stdio extension commands to add
     pub extensions: Vec<String>,
     /// List of streamable HTTP extension commands to add
@@ -127,6 +129,7 @@ impl Default for SessionBuilderConfig {
             resume: false,
             fork: false,
             no_session: false,
+            hidden_session_name: None,
             extensions: Vec::new(),
             streamable_http_extensions: Vec::new(),
             builtins: Vec::new(),
@@ -301,10 +304,22 @@ async fn resolve_session_id(
             output::render_error(&format!("Could not get working directory: {}", e));
             process::exit(1);
         });
+        let user_name = session_config.hidden_session_name.as_ref().and_then(|n| {
+            let trimmed = n.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        let session_name = user_name
+            .clone()
+            .unwrap_or_else(|| "CLI Session".to_string());
+        let user_provided = user_name.is_some();
         let session = session_manager
             .create_session(
                 working_dir,
-                "CLI Session".to_string(),
+                session_name.clone(),
                 SessionType::Hidden,
                 goose_mode,
             )
@@ -313,6 +328,17 @@ async fn resolve_session_id(
                 output::render_error(&format!("Could not create session: {}", e));
                 process::exit(1);
             });
+        if user_provided {
+            session_manager
+                .update(&session.id)
+                .user_provided_name(session_name)
+                .apply()
+                .await
+                .unwrap_or_else(|e| {
+                    output::render_error(&format!("Could not lock session name: {}", e));
+                    process::exit(1);
+                });
+        }
         session.id
     } else if session_config.resume {
         if let Some(ref session_id) = session_config.session_id {
@@ -632,6 +658,7 @@ mod tests {
             resume: false,
             fork: false,
             no_session: false,
+            hidden_session_name: None,
             extensions: vec!["echo test".to_string()],
             streamable_http_extensions: vec![StreamableHttpOptions {
                 url: "http://localhost:8080/mcp".to_string(),

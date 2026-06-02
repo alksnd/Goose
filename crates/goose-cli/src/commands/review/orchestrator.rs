@@ -30,7 +30,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -39,7 +39,56 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use super::handler::ReviewOptions;
+use super::output::{
+    record_subprocess_session_id, review_session_name, SubprocessFailure,
+};
 use goose::checks::Check;
+
+#[derive(Debug, Default, Clone)]
+pub struct OrchestratorStats {
+    pub failures: Vec<SubprocessFailure>,
+    pub checks_attempted: usize,
+    pub checks_succeeded: usize,
+    pub main_attempted: usize,
+    pub main_succeeded: usize,
+}
+
+impl OrchestratorStats {
+    pub fn subprocess_attempted(&self) -> usize {
+        self.checks_attempted + self.main_attempted
+    }
+
+    pub fn begin_subprocess(&mut self, kind: SubprocessKind) {
+        match kind {
+            SubprocessKind::Main => self.main_attempted += 1,
+            SubprocessKind::Check => self.checks_attempted += 1,
+        }
+    }
+
+    pub fn mark_success(&mut self, kind: SubprocessKind) {
+        match kind {
+            SubprocessKind::Main => self.main_succeeded += 1,
+            SubprocessKind::Check => self.checks_succeeded += 1,
+        }
+    }
+
+    pub fn record_failure(&mut self, label: impl Into<String>, reason: impl Into<String>) {
+        self.failures.push(SubprocessFailure {
+            label: label.into(),
+            reason: reason.into(),
+        });
+    }
+
+    pub fn has_failure(&self, label: &str) -> bool {
+        self.failures.iter().any(|f| f.label == label)
+    }
+}
+
+#[derive(Copy, Clone)]
+enum SubprocessKind {
+    Main,
+    Check,
+}
 
 /// Maximum number of check subprocesses we run concurrently. 4 is
 /// empirically the sweet spot before LLM-side rate limits and local
@@ -94,6 +143,9 @@ pub async fn run_checks_in_parallel(
     checks: &[Check],
     diff: &str,
     opts: &ReviewOptions,
+    review_id: &str,
+    session_ids: Arc<Mutex<Vec<String>>>,
+    stats: Arc<Mutex<OrchestratorStats>>,
 ) -> Vec<Vec<Finding>> {
     let semaphore = Arc::new(Semaphore::new(MAX_WORKERS));
     let mut set = JoinSet::new();
@@ -107,6 +159,9 @@ pub async fn run_checks_in_parallel(
         let max_turns = check.resolved_turn_limit(opts.default_turn_limit);
         let quiet = opts.quiet;
         let instructions = opts.instructions.clone();
+        let session_ids = session_ids.clone();
+        let stats = stats.clone();
+        let review_id = review_id.to_string();
 
         set.spawn(async move {
             // Bounded concurrency: drop the permit only after the
@@ -119,6 +174,9 @@ pub async fn run_checks_in_parallel(
                 model.as_deref(),
                 instructions.as_deref(),
                 Some(max_turns),
+                &review_id,
+                session_ids,
+                stats,
             )
             .await;
             (idx, check, result, quiet)
@@ -195,14 +253,23 @@ async fn run_single_check_subprocess(
     model: Option<&str>,
     instructions: Option<&str>,
     max_turns: Option<usize>,
+    review_id: &str,
+    session_ids: Arc<Mutex<Vec<String>>>,
+    stats: Arc<Mutex<OrchestratorStats>>,
 ) -> Result<Vec<Finding>> {
     let prompt = build_check_prompt(check, diff, instructions);
+    let label = format!("check '{}'", check.name);
+    let session_name = review_session_name(review_id, &label);
     let raw = run_subprocess_for_findings(
         &prompt,
-        &format!("check '{}'", check.name),
+        &label,
+        session_name,
         provider,
         model,
         max_turns,
+        SubprocessKind::Check,
+        session_ids,
+        stats,
     )
     .await?;
     let default_sev = check.severity_default.as_deref().unwrap_or("medium");
@@ -227,9 +294,53 @@ async fn run_single_check_subprocess(
 async fn run_subprocess_for_findings(
     prompt: &str,
     label: &str,
+    session_name: Option<String>,
     provider: Option<&str>,
     model: Option<&str>,
     max_turns: Option<usize>,
+    kind: SubprocessKind,
+    session_ids: Arc<Mutex<Vec<String>>>,
+    stats: Arc<Mutex<OrchestratorStats>>,
+) -> Result<Vec<RawFinding>> {
+    if let Ok(mut run_stats) = stats.lock() {
+        run_stats.begin_subprocess(kind);
+    }
+
+    let result = run_subprocess_for_findings_inner(
+        prompt,
+        label,
+        session_name,
+        provider,
+        model,
+        max_turns,
+        kind,
+        session_ids,
+        stats.clone(),
+    )
+    .await;
+
+    if let Ok(mut run_stats) = stats.lock() {
+        match &result {
+            Ok(_) => run_stats.mark_success(kind),
+            Err(_) if !run_stats.has_failure(label) => {
+                run_stats.record_failure(label, "error");
+            }
+            Err(_) => {}
+        }
+    }
+    result
+}
+
+async fn run_subprocess_for_findings_inner(
+    prompt: &str,
+    label: &str,
+    session_name: Option<String>,
+    provider: Option<&str>,
+    model: Option<&str>,
+    max_turns: Option<usize>,
+    _kind: SubprocessKind,
+    session_ids: Arc<Mutex<Vec<String>>>,
+    stats: Arc<Mutex<OrchestratorStats>>,
 ) -> Result<Vec<RawFinding>> {
     let goose_bin = std::env::current_exe().context("locate current goose binary")?;
 
@@ -259,6 +370,9 @@ async fn run_subprocess_for_findings(
     if let Some(t) = max_turns {
         cmd.arg("--max-turns").arg(t.to_string());
     }
+    if let Some(name) = session_name.as_deref() {
+        cmd.arg("-n").arg(name);
+    }
 
     let mut child = cmd
         .spawn()
@@ -277,12 +391,27 @@ async fn run_subprocess_for_findings(
     let output = match timeout(Duration::from_secs(CHECK_TIMEOUT_SECS), wait).await {
         Ok(o) => o.with_context(|| format!("wait on {label}"))?,
         Err(_) => {
+            record_subprocess_failure(&stats, label, "timeout");
+            record_subprocess_session_id(
+                &session_ids,
+                session_name.as_deref(),
+                "",
+            )
+            .await;
             anyhow::bail!("{label} timed out after {}s", CHECK_TIMEOUT_SECS);
         }
     };
 
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    record_subprocess_session_id(
+        &session_ids,
+        session_name.as_deref(),
+        &stderr,
+    )
+    .await;
+
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        record_subprocess_failure(&stats, label, "exit");
         anyhow::bail!(
             "{label} subprocess exited with status {}: {}",
             output.status,
@@ -291,7 +420,20 @@ async fn run_subprocess_for_findings(
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_findings(&stdout)
+    parse_findings(&stdout).map_err(|e| {
+        record_subprocess_failure(&stats, label, "parse");
+        e
+    })
+}
+
+fn record_subprocess_failure(
+    stats: &Arc<Mutex<OrchestratorStats>>,
+    label: &str,
+    reason: &str,
+) {
+    if let Ok(mut run_stats) = stats.lock() {
+        run_stats.record_failure(label, reason);
+    }
 }
 
 /// Run the main correctness pass as N parallel subprocesses, one per
@@ -313,6 +455,9 @@ pub async fn run_main_pass_in_parallel(
     diff: &str,
     base_prompt: &str,
     opts: &ReviewOptions,
+    review_id: &str,
+    session_ids: Arc<Mutex<Vec<String>>>,
+    stats: Arc<Mutex<OrchestratorStats>>,
 ) -> Vec<Finding> {
     let per_file = split_diff_by_file(diff);
     if per_file.is_empty() {
@@ -331,18 +476,26 @@ pub async fn run_main_pass_in_parallel(
         let quiet = opts.quiet;
         let instructions = opts.instructions.clone();
         let base_prompt = base_prompt.to_string();
+        let session_ids = session_ids.clone();
+        let stats = stats.clone();
+        let review_id = review_id.to_string();
 
         set.spawn(async move {
             let _permit = sem.acquire().await.expect("semaphore is never closed");
             let prompt =
                 build_main_pass_prompt(&path, &file_diff, &base_prompt, instructions.as_deref());
             let label = format!("main:{path}");
+            let session_name = review_session_name(&review_id, &label);
             let result = run_subprocess_for_findings(
                 &prompt,
                 &label,
+                session_name,
                 provider.as_deref(),
                 model.as_deref(),
                 None,
+                SubprocessKind::Main,
+                session_ids,
+                stats,
             )
             .await;
             (idx, path, result, quiet)
@@ -745,19 +898,23 @@ fn truncate(s: &str, max: usize) -> String {
 /// the format the in-process path produces. Findings whose severity
 /// ranks below `min_severity` are suppressed; this mirrors Amp's
 /// behavior of hiding `low` from the review output by default.
+pub fn filter_findings(findings: &[Finding], min_severity: Severity) -> Vec<Finding> {
+    findings
+        .iter()
+        .filter(|f| Severity::parse(&f.severity) >= min_severity)
+        .cloned()
+        .collect()
+}
+
 pub fn emit_findings(findings: &[Finding], min_severity: Severity) -> usize {
-    let mut emitted = 0usize;
-    for f in findings {
-        if Severity::parse(&f.severity) < min_severity {
-            continue;
-        }
+    let filtered = filter_findings(findings, min_severity);
+    for f in &filtered {
         // serde_json::to_string never fails for these owned strings.
         if let Ok(line) = serde_json::to_string(f) {
             println!("{line}");
-            emitted += 1;
         }
     }
-    emitted
+    filtered.len()
 }
 
 /// Severity floor for finding display. Mirrors Amp's CLI behavior of
