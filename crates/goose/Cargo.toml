@@ -213,6 +213,7 @@ pctx_code_mode = { version = "0.3", default-features = false, optional = true }
 icu_calendar = { version = "=2.1.1", default-features = false }
 icu_locale = { version = "=2.1.1", default-features = false }
 llama-cpp-sys-2 = { workspace = true, optional = true }
+iroh = "1.0.0-rc.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winapi = { workspace = true }
