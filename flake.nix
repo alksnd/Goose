@@ -42,7 +42,15 @@
           version = workspaceToml.workspace.package.version;
           src = self;
 
-          cargoLock.lockFile = ./Cargo.lock;
+          cargoLock = {
+            lockFile = ./Cargo.lock;
+            # `cudaforge` is a git dependency in Cargo.lock; importCargoLock
+            # vendors every git dep regardless of enabled features, so it needs
+            # an explicit hash for the build to evaluate offline.
+            outputHashes = {
+              "cudaforge-0.1.6" = "sha256-w0e/mfx08BkphDEFEWxuyxyZu/gHiG0m6RHx+3BLzDY=";
+            };
+          };
 
           LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
 
@@ -135,5 +143,13 @@
           '';
         };
       }
-    );
+    )
+    // {
+      # Home Manager module exposing `programs.goose` for declarative
+      # configuration of the goose CLI (and, when available, Goose Desktop).
+      homeManagerModules = rec {
+        goose = import ./nix/goose {inherit self;};
+        default = goose;
+      };
+    };
 }
