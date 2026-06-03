@@ -26,7 +26,6 @@ local-inference = [
     "dep:candle-transformers",
     "dep:llama-cpp-2",
     "dep:llama-cpp-sys-2",
-    "dep:tokenizers",
     "dep:symphonia",
     "dep:rubato",
     "dep:byteorder",
@@ -164,7 +163,7 @@ candle-core = { workspace = true, optional = true }
 candle-nn = { workspace = true, optional = true }
 candle-transformers = { version = "0.10", default-features = false, optional = true }
 byteorder = { version = "1.5", default-features = false, features = ["std"], optional = true }
-tokenizers = { version = "0.21", default-features = false, features = ["onig"], optional = true }
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 symphonia = { version = "0.5", default-features = false, features = ["aac", "adpcm", "alac", "isomp4", "mkv", "mp3", "pcm", "vorbis", "wav"], optional = true }
 rubato = { version = "0.16", default-features = false, optional = true }
 zip = { workspace = true }
@@ -206,6 +205,9 @@ process-wrap = { version = "9", default-features = false, features = ["std"] }
 nostr = { version = "0.44", default-features = false, features = ["nip44", "std"], optional = true }
 nostr-sdk = { version = "0.44", default-features = false, features = ["nip44"], optional = true }
 rustls = { workspace = true, optional = true }
+ort = { version = "2.0.0-rc.12", features = ["download-binaries"] }
+safetensors = "0.7.0"
+ndarray = "0.17.2"
 
 pctx_code_mode = { version = "0.3", default-features = false, optional = true }
 
