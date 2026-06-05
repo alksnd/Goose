@@ -58,6 +58,7 @@ pub struct DelegateParams {
     pub model: Option<String>,
     pub temperature: Option<f32>,
     pub max_turns: Option<usize>,
+    pub working_dir: Option<String>,
     #[serde(default)]
     pub r#async: bool,
 }
@@ -533,6 +534,10 @@ impl SummonClient {
                     "type": "integer",
                     "minimum": 1,
                     "description": "Maximum turns for this delegate. Overrides recipe settings.max_turns and GOOSE_SUBAGENT_MAX_TURNS."
+                },
+                "working_dir": {
+                    "type": "string",
+                    "description": "Working directory for the delegate. Must be within the parent session's working directory. Defaults to the parent's working directory."
                 },
                 "async": {
                     "type": "boolean",
@@ -1096,7 +1101,7 @@ impl SummonClient {
             .context
             .session_manager
             .create_session(
-                working_dir,
+                task_config.parent_working_dir.clone(),
                 "Delegated task".to_string(),
                 SessionType::SubAgent,
                 GooseMode::Auto,
@@ -1212,7 +1217,7 @@ impl SummonClient {
                 return Err(format!(
                     "Source '{}' has kind '{}' which cannot be delegated from summon",
                     source_name, source.source_type
-                ))
+                ));
             }
         };
 
@@ -1387,8 +1392,37 @@ impl SummonClient {
             );
         }
 
-        let task_config = TaskConfig::new(provider, &session.id, &session.working_dir, extensions)
-            .with_max_turns(Some(max_turns));
+        let effective_working_dir = if let Some(ref dir) = params.working_dir {
+            let requested = PathBuf::from(dir);
+            let resolved = if requested.is_absolute() {
+                requested
+            } else {
+                session.working_dir.join(&requested)
+            };
+            let canonical = resolved.canonicalize().map_err(|e| {
+                anyhow::anyhow!("working_dir '{}' could not be resolved: {}", dir, e)
+            })?;
+            let parent_canonical = session
+                .working_dir
+                .canonicalize()
+                .unwrap_or_else(|_| session.working_dir.clone());
+            if !canonical.starts_with(&parent_canonical) {
+                anyhow::bail!(
+                    "working_dir '{}' is outside the parent session directory",
+                    dir
+                );
+            }
+            if !canonical.is_dir() {
+                anyhow::bail!("working_dir '{}' is not a directory", dir);
+            }
+            canonical
+        } else {
+            session.working_dir.clone()
+        };
+
+        let task_config =
+            TaskConfig::new(provider, &session.id, &effective_working_dir, extensions)
+                .with_max_turns(Some(max_turns));
 
         Ok(task_config)
     }
@@ -1599,7 +1633,7 @@ impl SummonClient {
             .context
             .session_manager
             .create_session(
-                working_dir,
+                task_config.parent_working_dir.clone(),
                 description.clone(),
                 SessionType::SubAgent,
                 GooseMode::Auto,
