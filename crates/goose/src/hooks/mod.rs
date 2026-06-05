@@ -509,14 +509,19 @@ async fn run_command_hook(
     timeout: Duration,
 ) -> Result<std::process::Output> {
     let command = expand_plugin_root(raw_command, plugin_root);
-    let mut child = Command::new("sh")
+    let mut process = Command::new("sh");
+    process
         .arg("-c")
         .arg(&command)
         .env("PLUGIN_ROOT", plugin_root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    if let Some(path) = hook_path().await {
+        process.env("PATH", path);
+    }
+    let mut child = process
         .spawn()
         .with_context(|| format!("spawning hook `{command}`"))?;
 
@@ -529,6 +534,42 @@ async fn run_command_hook(
         Ok(res) => res.with_context(|| format!("waiting on hook `{command}`")),
         Err(_) => anyhow::bail!("hook `{command}` timed out after {:?}", timeout),
     }
+}
+
+async fn hook_path() -> Option<String> {
+    static HOOK_PATH: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
+    HOOK_PATH
+        .get_or_init(|| async {
+            #[cfg(not(windows))]
+            {
+                tokio::task::spawn_blocking(|| {
+                    crate::agents::platform_extensions::developer::shell::resolve_login_shell_path()
+                        .map(|login| {
+                            merge_paths(&login, &std::env::var("PATH").unwrap_or_default())
+                        })
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+            #[cfg(windows)]
+            {
+                None
+            }
+        })
+        .await
+        .clone()
+}
+
+fn merge_paths(first: &str, second: &str) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::new();
+    for entry in first.split(':').chain(second.split(':')) {
+        if !entry.is_empty() && seen.insert(entry) {
+            merged.push(entry);
+        }
+    }
+    merged.join(":")
 }
 
 fn expand_plugin_root(command: &str, plugin_root: &Path) -> String {
@@ -649,6 +690,14 @@ mod tests {
                 reason: "say something first".into(),
                 plugin: "p".into(),
             }
+        );
+    }
+
+    #[test]
+    fn merge_paths_keeps_login_entries_first() {
+        assert_eq!(
+            merge_paths("/opt/homebrew/bin:/bin", "/bin:/usr/bin:/custom/bin"),
+            "/opt/homebrew/bin:/bin:/usr/bin:/custom/bin"
         );
     }
 
