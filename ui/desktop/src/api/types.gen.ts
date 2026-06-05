@@ -818,7 +818,7 @@ export type ModelInfo = {
     /**
      * The maximum context length this model supports
      */
-    context_limit: number;
+    context_limit?: number;
     /**
      * Currency for the costs (default: "$")
      */
@@ -988,6 +988,11 @@ export type ProviderEngine = 'openai' | 'ollama' | 'anthropic';
  * Metadata about a provider's configuration requirements and capabilities
  */
 export type ProviderMetadata = {
+    /**
+     * Provider ID used in the canonical model registry (e.g. "xiaomi-token-plan-sgp").
+     * When set, used as a fallback for resolving context limits from canonical data.
+     */
+    catalog_provider_id?: string | null;
     /**
      * Required configuration keys
      */

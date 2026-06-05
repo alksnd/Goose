@@ -290,10 +290,16 @@ pub fn create_custom_provider(
         String::new()
     };
 
+    // Use 0 as the "not configured" sentinel for context_limit.
+    // normalize_model_config fills in the real value at runtime via
+    // the known_models → catalog → canonical fallback chain.
+    // The metadata API endpoint resolves 0 to the catalog value
+    // before serving to the desktop UI, so stale cached limits are
+    // never persisted — catalog updates propagate automatically.
     let model_infos: Vec<ModelInfo> = params
         .models
         .into_iter()
-        .map(|name| ModelInfo::new(name, 128000))
+        .map(|name| ModelInfo::new(name, 0))
         .collect();
 
     let engine = ProviderEngine::from_str(&params.engine)?;
@@ -362,10 +368,11 @@ pub fn update_custom_provider(params: UpdateCustomProviderParams) -> Result<()> 
     };
 
     if editable {
+        // Use 0 sentinel — same as create_custom_provider.
         let model_infos: Vec<ModelInfo> = params
             .models
             .into_iter()
-            .map(|name| ModelInfo::new(name, 128000))
+            .map(|name| ModelInfo::new(name, 0))
             .collect();
 
         let engine = ProviderEngine::from_str(&params.engine)?;

@@ -58,8 +58,22 @@ impl ProviderEntry {
     }
 
     fn normalize_model_config(&self, mut model: ModelConfig) -> ModelConfig {
-        model = model.with_canonical_limits(&self.metadata.name);
+        // Normalize the 0 sentinel to None so the entire fallback chain
+        // treats it as "not configured".  Without this, providers without
+        // a catalog_provider_id would run with an actual context_limit of 0.
+        if model.context_limit == Some(0) {
+            model.context_limit = None;
+        }
 
+        // 1. Check known_models metadata first for explicit per-model limits
+        //    (e.g. custom provider JSON with per-model context_limit values,
+        //    or desktop UI inventory entries).
+        //
+        //    All positive values are honored, including 128000.  We cannot
+        //    distinguish a stale auto-generated 128k placeholder from a
+        //    hand-authored intentional 128k cap by value alone, so we
+        //    preserve the stored value and let the user update it if they
+        //    want the catalog default.
         if model.context_limit.is_none() {
             if let Some(info) = self
                 .metadata
@@ -70,6 +84,21 @@ impl ProviderEntry {
                 model.context_limit = Some(info.context_limit);
             }
         }
+
+        // 2. Try the explicit catalog_provider_id (e.g. "openrouter").
+        //    Only overrides when context_limit is unset or still the 0
+        //    sentinel.  A positive value from known_models or GOOSE_CONTEXT_LIMIT
+        //    is treated as an explicit override and preserved.  Stale picker
+        //    values are corrected at the source (get_provider_models /
+        //    resolve_provider_model_info now apply catalog lookup).
+        if let Some(ref catalog_id) = self.metadata.catalog_provider_id {
+            model = model.with_catalog_provider_fallback(catalog_id);
+        }
+
+        // 3. Fall back to canonical limits from the raw provider name.
+        //    Internally guarded by is_none(), so won't override a value
+        //    already set by steps 1 or 2.
+        model = model.with_canonical_limits(&self.metadata.name);
 
         model
     }
@@ -219,18 +248,37 @@ impl ProviderRegistry {
             .first()
             .map(|m| m.name.clone())
             .unwrap_or_default();
+        // Resolve 0-sentinel context_limits from the catalog on the fly.
+        // This ensures the desktop UI sees the correct limit even though
+        // the stored config uses 0 as the "not configured" sentinel.
+        // Catalog updates propagate automatically without re-saving the
+        // provider — no stale cached limits.
         let known_models: Vec<ModelInfo> = config
             .models
             .iter()
-            .map(|m| ModelInfo {
-                name: m.name.clone(),
-                resolved_model: None,
-                context_limit: m.context_limit,
-                input_token_cost: m.input_token_cost,
-                output_token_cost: m.output_token_cost,
-                currency: m.currency.clone(),
-                supports_cache_control: Some(m.supports_cache_control.unwrap_or(false)),
-                reasoning: m.reasoning,
+            .map(|m| {
+                let context_limit = if m.context_limit == 0 {
+                    config
+                        .catalog_provider_id
+                        .as_deref()
+                        .and_then(|cid| {
+                            crate::providers::canonical::maybe_get_canonical_model(cid, &m.name)
+                                .map(|c| c.limit.context)
+                        })
+                        .unwrap_or(0)
+                } else {
+                    m.context_limit
+                };
+                ModelInfo {
+                    name: m.name.clone(),
+                    resolved_model: None,
+                    context_limit,
+                    input_token_cost: m.input_token_cost,
+                    output_token_cost: m.output_token_cost,
+                    currency: m.currency.clone(),
+                    supports_cache_control: Some(m.supports_cache_control.unwrap_or(false)),
+                    reasoning: m.reasoning,
+                }
             })
             .collect();
 
@@ -288,6 +336,7 @@ impl ProviderRegistry {
             config_keys,
             setup_steps: config.setup_steps.clone(),
             model_selection_hint: None,
+            catalog_provider_id: config.catalog_provider_id.clone(),
         };
         let inventory_config_keys = custom_metadata.config_keys.clone();
         let default_inventory_configured = Arc::new(move || {

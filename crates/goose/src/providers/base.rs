@@ -380,6 +380,11 @@ pub fn get_current_model() -> Option<String> {
 
 pub static MSG_COUNT_FOR_SESSION_NAME_GENERATION: usize = 3;
 
+/// Serde helper: skip serializing usize fields that equal 0.
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Information about a model's capabilities
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
 pub struct ModelInfo {
@@ -389,6 +394,7 @@ pub struct ModelInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_model: Option<String>,
     /// The maximum context length this model supports
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub context_limit: usize,
     /// Cost per token for input in USD (optional)
     pub input_token_cost: Option<f64>,
@@ -496,6 +502,10 @@ pub struct ProviderMetadata {
     /// Hint shown in the model picker when this provider manages its own model selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_selection_hint: Option<String>,
+    /// Provider ID used in the canonical model registry (e.g. "xiaomi-token-plan-sgp").
+    /// When set, used as a fallback for resolving context limits from canonical data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_provider_id: Option<String>,
 }
 
 impl ProviderMetadata {
@@ -521,6 +531,7 @@ impl ProviderMetadata {
             config_keys,
             setup_steps: vec![],
             model_selection_hint: None,
+            catalog_provider_id: None,
         }
     }
 
@@ -543,6 +554,7 @@ impl ProviderMetadata {
             config_keys,
             setup_steps: vec![],
             model_selection_hint: None,
+            catalog_provider_id: None,
         }
     }
 
@@ -557,6 +569,7 @@ impl ProviderMetadata {
             config_keys: vec![],
             setup_steps: vec![],
             model_selection_hint: None,
+            catalog_provider_id: None,
         }
     }
 

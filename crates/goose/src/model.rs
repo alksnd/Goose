@@ -181,7 +181,7 @@ impl ModelConfig {
                         "GOOSE_CONTEXT_LIMIT".to_string(),
                         String::new(),
                         e.to_string(),
-                    ))
+                    ));
                 }
             }
         };
@@ -238,10 +238,65 @@ impl ModelConfig {
                 self.context_limit = Some(canonical.limit.context);
             }
             if self.max_tokens.is_none() {
+                // Compare against the effective context_limit (which may
+                // be a lower user override like GOOSE_CONTEXT_LIMIT=65536),
+                // not the raw catalog context.  Otherwise a 65k window
+                // could request 131k output tokens, overrunning the budget.
+                let effective_ctx = self.context_limit.unwrap_or(canonical.limit.context);
                 self.max_tokens = canonical
                     .limit
                     .output
-                    .filter(|&output| output < canonical.limit.context)
+                    .filter(|&output| output < effective_ctx)
+                    .map(|output| output as i32);
+            }
+            if self.reasoning.is_none() {
+                self.reasoning = canonical.reasoning;
+            }
+        }
+
+        self
+    }
+
+    /// Try resolving `context_limit` from canonical model data using a
+    /// `catalog_provider_id` (e.g. "openrouter", "xiaomi-token-plan-sgp")
+    /// as the provider key.
+    ///
+    /// Called *before* `with_canonical_limits` so the user-configured catalog
+    /// takes priority over the inference path that matches by model name
+    /// alone (e.g. `anthropic/claude-sonnet-4` → Anthropic).
+    ///
+    /// Overrides the current `context_limit` when it is unset **or** equals
+    /// the `0` sentinel from `create_custom_provider`.  A different positive
+    /// value means the user or config explicitly set a limit (e.g. via
+    /// `GOOSE_CONTEXT_LIMIT`) and is preserved.  Stale picker values are
+    /// corrected at the source — `get_provider_models` and
+    /// `resolve_provider_model_info` now apply the catalog lookup before
+    /// returning model info to the desktop UI.
+    pub fn with_catalog_provider_fallback(mut self, catalog_provider_id: &str) -> Self {
+        let canonical = crate::providers::canonical::maybe_get_canonical_model(
+            catalog_provider_id,
+            &self.model_name,
+        );
+
+        if let Some(canonical) = canonical {
+            // Override when context_limit is unset or is the 0 sentinel
+            // from create_custom_provider.  A positive value means the
+            // user explicitly set a limit (e.g. GOOSE_CONTEXT_LIMIT) —
+            // preserve it.  Stale picker values are now corrected at the
+            // source by get_provider_models / resolve_provider_model_info.
+            if self.context_limit.is_none() || self.context_limit == Some(0) {
+                self.context_limit = Some(canonical.limit.context);
+            }
+            if self.max_tokens.is_none() {
+                // Compare against the effective context_limit (which may
+                // be a lower user override like GOOSE_CONTEXT_LIMIT=65536),
+                // not the raw catalog context.  Otherwise a 65k window
+                // could request 131k output tokens, overrunning the budget.
+                let effective_ctx = self.context_limit.unwrap_or(canonical.limit.context);
+                self.max_tokens = canonical
+                    .limit
+                    .output
+                    .filter(|&output| output < effective_ctx)
                     .map(|output| output as i32);
             }
             if self.reasoning.is_none() {
@@ -956,6 +1011,113 @@ mod tests {
             let config =
                 ModelConfig::new_or_fail("gpt-5.4-nano-low").with_canonical_limits("openai");
             assert_eq!(config.context_limit, Some(400_000));
+        }
+
+        #[test]
+        fn catalog_provider_id_fallback_resolves_context_limit() {
+            let _guard = env_lock::lock_env([
+                ("GOOSE_MAX_TOKENS", None::<&str>),
+                ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ]);
+
+            // "custom_xiaomi_token_plan__sgp" is NOT a known canonical provider,
+            // so direct lookup should fail.
+            let config = ModelConfig::new_or_fail("mimo-v2.5-pro")
+                .with_canonical_limits("custom_xiaomi_token_plan__sgp");
+            assert_eq!(
+                config.context_limit, None,
+                "raw custom provider name should NOT resolve canonical model"
+            );
+
+            // "xiaomi-token-plan-sgp" IS the catalog_provider_id — fallback should resolve.
+            let config = config.with_catalog_provider_fallback("xiaomi-token-plan-sgp");
+            assert_eq!(
+                config.context_limit,
+                Some(1_048_576),
+                "catalog_provider_id should resolve canonical model context limit"
+            );
+        }
+
+        #[test]
+        fn catalog_provider_id_fallback_preserves_explicit_user_limit() {
+            let _guard = env_lock::lock_env([
+                ("GOOSE_MAX_TOKENS", None::<&str>),
+                ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ]);
+
+            // A non-default positive value (e.g. from GOOSE_CONTEXT_LIMIT)
+            // must be preserved — the catalog should not override it.
+            // Stale picker values are corrected at the source endpoints.
+            let mut config = ModelConfig::new_or_fail("mimo-v2.5-pro");
+            config.context_limit = Some(512_000);
+            let config = config.with_catalog_provider_fallback("xiaomi-token-plan-sgp");
+            assert_eq!(
+                config.context_limit,
+                Some(512_000),
+                "explicit positive context_limit should not be overridden by catalog fallback"
+            );
+        }
+
+        #[test]
+        fn catalog_provider_id_fallback_overrides_default_placeholder() {
+            let _guard = env_lock::lock_env([
+                ("GOOSE_MAX_TOKENS", None::<&str>),
+                ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ]);
+
+            // 0 is the "not configured" sentinel from create_custom_provider
+            // — the catalog should override it.
+            let mut config = ModelConfig::new_or_fail("mimo-v2.5-pro");
+            config.context_limit = Some(0);
+            let config = config.with_catalog_provider_fallback("xiaomi-token-plan-sgp");
+            assert_eq!(
+                config.context_limit,
+                Some(1_048_576),
+                "placeholder 0 should be overridden by catalog fallback"
+            );
+        }
+
+        #[test]
+        fn catalog_output_tokens_capped_to_effective_context() {
+            let _guard = env_lock::lock_env([
+                ("GOOSE_MAX_TOKENS", None::<&str>),
+                ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ]);
+
+            // Simulate a user override with GOOSE_CONTEXT_LIMIT=65536
+            // combined with a catalog-backed provider that has a much
+            // larger context (1M) and output limit (131k).
+            let mut config = ModelConfig::new_or_fail("mimo-v2.5-pro");
+            config.context_limit = Some(65_536); // explicit lower limit
+            let config = config.with_catalog_provider_fallback("xiaomi-token-plan-sgp");
+            assert_eq!(
+                config.context_limit,
+                Some(65_536),
+                "explicit context_limit should be preserved"
+            );
+            // Output tokens must be capped to the effective 65k context,
+            // not the catalog's 1M context — otherwise requests would
+            // ask for 131k output tokens in a 65k window.
+            assert!(
+                config.max_tokens.unwrap_or(0) <= 65_536,
+                "max_tokens ({}) should not exceed effective context_limit (65536)",
+                config.max_tokens.unwrap_or(0),
+            );
+        }
+
+        #[test]
+        fn catalog_provider_id_fallback_unknown_id_is_noop() {
+            let _guard = env_lock::lock_env([
+                ("GOOSE_MAX_TOKENS", None::<&str>),
+                ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ]);
+
+            let config = ModelConfig::new_or_fail("mimo-v2.5-pro")
+                .with_catalog_provider_fallback("totally-unknown-provider");
+            assert_eq!(
+                config.context_limit, None,
+                "unknown catalog_provider_id should leave context_limit as None"
+            );
         }
     }
 

@@ -937,13 +937,41 @@ pub async fn get_provider_models(
         )));
     }
 
-    let model_config = ModelConfig::new(&metadata.default_model)?.with_canonical_limits(&name);
+    // Do not pre-fill with canonical limits here — normalize_model_config
+    // inside create handles the full chain: known_models → catalog → canonical.
+    let model_config = ModelConfig::new(&metadata.default_model)?;
     let provider = goose::providers::create(&name, model_config, Vec::new()).await?;
 
     let models_result = provider.fetch_recommended_model_info().await;
 
     match models_result {
-        Ok(models) => Ok(Json(models)),
+        Ok(mut models) => {
+            // When catalog_provider_id is set, override each model's
+            // context_limit with the catalog value.  The provider's
+            // fetch_recommended_model_info uses the raw custom name, so
+            // budgets can be stale (e.g. 128k for Xiaomi, 200k for
+            // OpenRouter/Anthropic).
+            // Apply explicit per-model limits from the provider's JSON
+            // config (known_models) before falling back to the catalog.
+            // This ensures user-configured caps (e.g. 256k for a specific
+            // model) take precedence over the catalog's default.
+            for info in &mut models {
+                let known_override = metadata
+                    .known_models
+                    .iter()
+                    .find(|m| m.name.eq_ignore_ascii_case(&info.name) && m.context_limit > 0);
+                if let Some(known) = known_override {
+                    info.context_limit = known.context_limit;
+                } else if let Some(ref catalog_id) = metadata.catalog_provider_id {
+                    if let Some(canonical) = goose::providers::canonical::maybe_get_canonical_model(
+                        catalog_id, &info.name,
+                    ) {
+                        info.context_limit = canonical.limit.context;
+                    }
+                }
+            }
+            Ok(Json(models))
+        }
         Err(provider_error) => Err(provider_error.into()),
     }
 }
@@ -971,13 +999,35 @@ pub async fn resolve_provider_model_info(
         )));
     }
 
-    let model_config = ModelConfig::new(model)?.with_canonical_limits(name);
-    let provider = goose::providers::create(name, model_config.clone(), Vec::new()).await?;
+    // Do not pre-fill context_limit with catalog or canonical values here.
+    // ProviderEntry::normalize_model_config (called inside create) applies
+    // the correct chain:  known_models → catalog → canonical.  Pre-filling
+    // would set a positive value that causes normalize_model_config to skip
+    // the known_models override, losing explicit per-model limits from the
+    // provider's JSON config.
+    let model_config = ModelConfig::new(model)?;
+    let provider = goose::providers::create(name, model_config, Vec::new()).await?;
+    // Use the registry-normalized config as the authoritative source so that
+    // explicit per-model limits from the JSON config (e.g. a custom provider
+    // capping a model at 256k) are reflected in the returned model info.
+    let normalized_limit = provider.get_model_config().context_limit();
     match provider.fetch_model_info(model).await {
-        Ok(info) => Ok(info),
+        Ok(mut info) => {
+            // When catalog_provider_id is set, the provider's internal
+            // fetch_model_info uses self.get_name() (the raw custom provider
+            // name) to resolve canonical metadata, which misses the catalog.
+            // Override context_limit from the registry-normalized config.
+            if metadata.catalog_provider_id.is_some() {
+                info.context_limit = normalized_limit;
+                if let Some(reasoning) = provider.get_model_config().reasoning {
+                    info.reasoning = reasoning;
+                }
+            }
+            Ok(info)
+        }
         Err(error) => {
-            let mut info = ModelInfo::new(model, model_config.context_limit());
-            info.reasoning = model_config.is_reasoning_model();
+            let mut info = ModelInfo::new(model, normalized_limit);
+            info.reasoning = provider.get_model_config().is_reasoning_model();
             tracing::debug!(
                 provider = name,
                 model,
