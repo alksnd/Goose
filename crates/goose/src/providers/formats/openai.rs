@@ -404,7 +404,12 @@ pub fn format_messages_with_options(
             if !pending_assistant_reasoning.is_empty() {
                 reasoning_text =
                     merge_reasoning_text(&pending_assistant_reasoning, &reasoning_text);
-                pending_assistant_reasoning.clear();
+                // Advance pending to the merged value so the NEXT assistant
+                // message (e.g. a tool-call chunk) receives the full reasoning,
+                // not a stale prefix.  We do NOT clear it here — clearing
+                // happens at the top of the loop on non-assistant messages
+                // (the true turn boundary).
+                pending_assistant_reasoning = reasoning_text.clone();
             }
         }
 
@@ -3107,6 +3112,175 @@ data: [DONE]"#;
         assert_eq!(spec[0]["role"], "user");
         assert_eq!(spec[1]["role"], "assistant");
         assert!(spec[1].get("reasoning_content").is_none());
+
+        Ok(())
+    }
+
+    /// Regression test for DeepSeek thinking-mode 400 error.
+    ///
+    /// When DeepSeek streams a response with thinking mode enabled, the
+    /// conversation can contain:
+    ///   1. Assistant(Thinking: "reasoning")         — thinking-only chunk
+    ///   2. Assistant(Text: "I'll call a tool…")     — text content chunk
+    ///   3. Assistant(ToolRequest: "shell")           — tool-call chunk
+    ///   4. User(ToolResponse)                        — tool result
+    ///
+    /// All assistant messages in steps 1–3 must carry `reasoning_content`
+    /// when sent back to the API.  If the reasoning is consumed by message 2
+    /// (text-only, no tool_calls) and then cleared, message 3 loses it and
+    /// DeepSeek returns: "reasoning_content in thinking mode must be passed
+    /// back to the API."
+    #[test]
+    fn test_format_messages_reasoning_survives_text_before_tool_call() -> anyhow::Result<()> {
+        let messages = vec![
+            // Step 1: thinking-only chunk (streamed before text)
+            Message::assistant().with_content(MessageContent::thinking("reasoning", "")),
+            // Step 2: text content chunk (no tool_calls)
+            Message::assistant().with_text("I'll call a tool."),
+            // Step 3: tool-call chunk (no thinking — already yielded above)
+            Message::assistant().with_tool_request(
+                "tc1",
+                Ok(CallToolRequestParams::new("shell").with_arguments(object!({"command": "ls"}))),
+            ),
+        ];
+
+        let spec = format_messages_with_options(
+            &messages,
+            &ImageFormat::OpenAi,
+            OpenAiFormatOptions {
+                preserve_thinking_context: true,
+            },
+        );
+
+        // Messages 2 (text) and 3 (tool_calls) are emitted separately
+        // because message 2 has content (text).
+        let text_msg = spec.iter().find(|m| {
+            m.get("content")
+                .and_then(|c| c.as_str())
+                .is_some_and(|s| !s.is_empty())
+        });
+        let tool_msg = spec.iter().find(|m| m.get("tool_calls").is_some());
+
+        assert!(text_msg.is_some(), "expected a text message");
+        assert!(tool_msg.is_some(), "expected a tool_calls message");
+
+        // Both messages should carry reasoning_content
+        assert_eq!(
+            text_msg.unwrap()["reasoning_content"],
+            "reasoning",
+            "text message must carry reasoning_content"
+        );
+        assert_eq!(
+            tool_msg.unwrap()["reasoning_content"],
+            "reasoning",
+            "tool_calls message must carry reasoning_content — DeepSeek rejects without it"
+        );
+
+        Ok(())
+    }
+
+    /// Verify that when multiple thinking chunks are merged for a text message,
+    /// the FULL merged reasoning (not just the first chunk) carries forward to
+    /// the next tool-call message.  This is the exact scenario DeepSeek streams:
+    /// Thinking("a") → Thinking("b")+Text → ToolRequest — the tool call must
+    /// receive reasoning_content "ab", not just "a".
+    #[test]
+    fn test_format_messages_merged_reasoning_carries_forward() -> anyhow::Result<()> {
+        let messages = vec![
+            // Chunk 1: thinking-only ("a")
+            Message::assistant().with_content(MessageContent::thinking("a", "")),
+            // Chunk 2: thinking + text ("b" + visible text)
+            Message::assistant()
+                .with_content(MessageContent::thinking("b", ""))
+                .with_text("I'll call a tool."),
+            // Chunk 3: tool-call only (no thinking)
+            Message::assistant().with_tool_request(
+                "tc1",
+                Ok(CallToolRequestParams::new("shell").with_arguments(object!({"command": "ls"}))),
+            ),
+        ];
+
+        let spec = format_messages_with_options(
+            &messages,
+            &ImageFormat::OpenAi,
+            OpenAiFormatOptions {
+                preserve_thinking_context: true,
+            },
+        );
+
+        let text_msg = spec.iter().find(|m| {
+            m.get("content")
+                .and_then(|c| c.as_str())
+                .is_some_and(|s| !s.is_empty())
+        });
+        let tool_msg = spec.iter().find(|m| m.get("tool_calls").is_some());
+
+        assert!(text_msg.is_some(), "expected a text message");
+        assert!(tool_msg.is_some(), "expected a tool_calls message");
+
+        // Text message should have merged reasoning "ab"
+        assert_eq!(
+            text_msg.unwrap()["reasoning_content"],
+            "ab",
+            "text message must carry merged reasoning_content"
+        );
+        // Tool-call message must also carry the FULL merged reasoning "ab",
+        // not just the stale prefix "a".
+        assert_eq!(
+            tool_msg.unwrap()["reasoning_content"],
+            "ab",
+            "tool_calls message must carry full merged reasoning_content, not stale prefix"
+        );
+
+        Ok(())
+    }
+
+    /// Verify that reasoning_content is still cleared across user messages
+    /// (the original safety property must not regress).
+    #[test]
+    fn test_format_messages_reasoning_cleared_across_user_message_boundary() -> anyhow::Result<()> {
+        let messages = vec![
+            // Turn 1: assistant with thinking + tool call
+            Message::assistant().with_content(MessageContent::thinking("turn-1 thinking", "")),
+            Message::assistant().with_tool_request(
+                "tc1",
+                Ok(CallToolRequestParams::new("read").with_arguments(object!({"path": "/tmp"}))),
+            ),
+            // Tool response (user role)
+            Message::user().with_tool_response(
+                "tc1",
+                Ok(rmcp::model::CallToolResult::success(vec![
+                    RawContent::text("file contents").no_annotation(),
+                ])),
+            ),
+            // Turn 2: assistant with thinking + tool call (fresh reasoning)
+            Message::assistant().with_content(MessageContent::thinking("turn-2 thinking", "")),
+            Message::assistant().with_tool_request(
+                "tc2",
+                Ok(CallToolRequestParams::new("write")
+                    .with_arguments(object!({"path": "/tmp/out", "content": "done"}))),
+            ),
+        ];
+
+        let spec = format_messages_with_options(
+            &messages,
+            &ImageFormat::OpenAi,
+            OpenAiFormatOptions {
+                preserve_thinking_context: true,
+            },
+        );
+
+        // Find tool_calls messages — one per turn
+        let tool_msgs: Vec<_> = spec
+            .iter()
+            .filter(|m| m.get("tool_calls").is_some())
+            .collect();
+        assert_eq!(tool_msgs.len(), 2, "expected two tool_calls messages");
+
+        // Turn 1 tool_calls should have turn-1 reasoning only
+        assert_eq!(tool_msgs[0]["reasoning_content"], "turn-1 thinking");
+        // Turn 2 tool_calls should have turn-2 reasoning only (not stale turn-1)
+        assert_eq!(tool_msgs[1]["reasoning_content"], "turn-2 thinking");
 
         Ok(())
     }

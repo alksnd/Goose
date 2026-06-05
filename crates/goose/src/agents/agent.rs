@@ -1810,6 +1810,16 @@ impl Agent {
                 // reasoning without hiding final-only non-streaming thoughts.
                 let mut surfaced_thinking_in_turn = false;
 
+                // Accumulate thinking content across all streamed messages in this
+                // turn. When DeepSeek (and similar providers) stream a response with
+                // tool calls, the thinking arrives in intermediate chunks BEFORE the
+                // tool-call chunk. The intermediate messages are stored separately,
+                // but the tool-request message must ALSO carry the thinking content
+                // so that format_messages_with_options can set reasoning_content on
+                // it. Without this, providers that require reasoning_content on ALL
+                // assistant messages with tool_calls return a 400 error.
+                let mut turn_thinking_content: Vec<MessageContent> = Vec::new();
+
                 while let Some(next) = stream.next().await {
                     if is_token_cancelled(&cancel_token) || exit_chat {
                         break;
@@ -1865,6 +1875,13 @@ impl Agent {
                                     let text = filtered_response.as_concat_text();
                                     if !text.is_empty() {
                                         last_assistant_text = text;
+                                    }
+                                    // Accumulate thinking content from intermediate streamed
+                                    // messages so it can be attached to later tool-request messages.
+                                    for content in &response.content {
+                                        if matches!(content, MessageContent::Thinking(_)) {
+                                            turn_thinking_content.push(content.clone());
+                                        }
                                     }
                                     messages_to_add.push(response);
                                     continue;
@@ -2039,9 +2056,21 @@ impl Agent {
                                     }
                                 }
 
-                                // Preserve thinking/reasoning content from the original response
-                                // Gemini (and other thinking models) require thinking to be echoed back
-                                // Kimi/DeepSeek require reasoning_content on assistant tool call messages
+                                // Preserve thinking/reasoning content from the original response.
+                                // Gemini (and other thinking models) require thinking to be echoed back.
+                                // Kimi/DeepSeek require reasoning_content on assistant tool call messages.
+                                //
+                                // When DeepSeek streams a response with tool calls, the thinking
+                                // arrives in intermediate chunks BEFORE the tool-call chunk. Those
+                                // intermediate messages are already pushed to messages_to_add above,
+                                // but the tool-request message must ALSO carry the thinking so that
+                                // format_messages_with_options can set reasoning_content on it.
+                                // Use turn_thinking_content (accumulated from intermediate messages)
+                                // as a fallback when the current response has no thinking of its own.
+                                // Preserve thinking content from the response (if any).
+                                // Do NOT fall back to turn_thinking_content here — those
+                                // intermediate Thinking messages were already pushed to
+                                // messages_to_add by the num_tool_requests == 0 path above.
                                 let thinking_content: Vec<MessageContent> = response.content.iter()
                                     .filter(|c| matches!(c, MessageContent::Thinking(_)))
                                     .cloned()
@@ -2055,11 +2084,20 @@ impl Agent {
                                     messages_to_add.push(thinking_msg);
                                 }
 
-                                // Collect reasoning content to attach to tool request messages
-                                let reasoning_content: Vec<MessageContent> = response.content.iter()
-                                    .filter(|c| matches!(c, MessageContent::Thinking(_)))
-                                    .cloned()
-                                    .collect();
+                                // Collect reasoning content to attach to tool request messages.
+                                // Prefer thinking from the current response; fall back to the
+                                // accumulated turn_thinking_content from earlier intermediate chunks.
+                                let reasoning_content: Vec<MessageContent> = {
+                                    let from_response: Vec<MessageContent> = response.content.iter()
+                                        .filter(|c| matches!(c, MessageContent::Thinking(_)))
+                                        .cloned()
+                                        .collect();
+                                    if from_response.is_empty() && !turn_thinking_content.is_empty() {
+                                        turn_thinking_content.clone()
+                                    } else {
+                                        from_response
+                                    }
+                                };
 
                                 for request in frontend_requests.iter().chain(remaining_requests.iter()) {
                                     if request.tool_call.is_ok() {
