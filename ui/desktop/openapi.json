@@ -1993,6 +1993,248 @@
         }
       }
     },
+    "/goose-bot/analytics": {
+      "get": {
+        "tags": [
+          "goose_bot"
+        ],
+        "operationId": "get_analytics",
+        "responses": {
+          "200": {
+            "description": "Per-install analytics rollups",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GooseBotAnalytics"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Setup not completed"
+          }
+        }
+      }
+    },
+    "/goose-bot/comment": {
+      "post": {
+        "tags": [
+          "goose_bot"
+        ],
+        "operationId": "comment",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GooseBotCommentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Comment accepted, replying in background",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GooseBotReviewResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error"
+          }
+        }
+      }
+    },
+    "/goose-bot/prefs": {
+      "get": {
+        "tags": [
+          "goose_bot"
+        ],
+        "operationId": "get_prefs",
+        "responses": {
+          "200": {
+            "description": "Current Goose Bot preferences",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GooseBotPrefs"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "goose_bot"
+        ],
+        "operationId": "put_prefs",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GooseBotPrefsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Preferences saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GooseBotPrefsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error"
+          },
+          "500": {
+            "description": "Internal error"
+          }
+        }
+      }
+    },
+    "/goose-bot/repos": {
+      "get": {
+        "tags": [
+          "goose_bot"
+        ],
+        "operationId": "get_repos",
+        "responses": {
+          "200": {
+            "description": "Repos accessible to the installation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GooseBotReposResponse"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Setup not completed"
+          },
+          "502": {
+            "description": "Switchboard / GitHub error"
+          }
+        }
+      }
+    },
+    "/goose-bot/review": {
+      "post": {
+        "tags": [
+          "goose_bot"
+        ],
+        "operationId": "review",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GooseBotReviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Review accepted, running in background",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GooseBotReviewResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error"
+          }
+        }
+      }
+    },
+    "/goose-bot/setup": {
+      "post": {
+        "tags": [
+          "goose_bot"
+        ],
+        "operationId": "setup",
+        "responses": {
+          "200": {
+            "description": "Goose Bot connected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GooseBotSetupResponse"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Install timed out"
+          },
+          "409": {
+            "description": "GitHub App is not installed"
+          },
+          "500": {
+            "description": "Internal error"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "goose_bot"
+        ],
+        "operationId": "disconnect",
+        "responses": {
+          "200": {
+            "description": "Local install cleared and switchboard registration removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GooseBotDisconnectResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error"
+          }
+        }
+      }
+    },
+    "/goose-bot/status": {
+      "get": {
+        "tags": [
+          "goose_bot"
+        ],
+        "operationId": "get_status",
+        "responses": {
+          "200": {
+            "description": "Cached GitHub App installation id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GooseBotStatusResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/handle_nanogpt": {
       "post": {
         "tags": [
@@ -5710,6 +5952,306 @@
           }
         ]
       },
+      "GooseBotAnalytics": {
+        "type": "object",
+        "properties": {
+          "commits_pushed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "issues_handled": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "prs_reviewed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "GooseBotCommentRequest": {
+        "type": "object",
+        "required": [
+          "github_token",
+          "repo",
+          "pr_number",
+          "pr_url",
+          "comment_body",
+          "commenter"
+        ],
+        "properties": {
+          "comment_body": {
+            "type": "string"
+          },
+          "comment_id": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "minimum": 0
+          },
+          "commenter": {
+            "type": "string"
+          },
+          "github_token": {
+            "type": "string"
+          },
+          "head_ref": {
+            "type": "string"
+          },
+          "head_repo": {
+            "type": "string"
+          },
+          "is_pr": {
+            "type": "boolean",
+            "description": "Omitted in older switchboard payloads (treated as PR); current switchboard always sends this."
+          },
+          "pr_number": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pr_url": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          }
+        }
+      },
+      "GooseBotDisconnectResponse": {
+        "type": "object",
+        "required": [
+          "disconnected"
+        ],
+        "properties": {
+          "disconnected": {
+            "type": "boolean"
+          }
+        }
+      },
+      "GooseBotPrefs": {
+        "type": "object",
+        "properties": {
+          "allow_act_on_issues": {
+            "type": "boolean"
+          },
+          "allow_commit_on_fix": {
+            "type": "boolean"
+          },
+          "allow_open_new_prs": {
+            "type": "boolean"
+          },
+          "auto_review_on_pr_open": {
+            "type": "boolean"
+          },
+          "custom_instructions": {
+            "type": "string"
+          },
+          "review_model": {
+            "type": "string",
+            "nullable": true
+          },
+          "review_model_choice": {
+            "$ref": "#/components/schemas/ReviewModelChoice"
+          },
+          "review_output_style": {
+            "$ref": "#/components/schemas/ReviewOutputStyle"
+          },
+          "review_provider": {
+            "type": "string",
+            "nullable": true
+          },
+          "review_severity": {
+            "$ref": "#/components/schemas/ReviewSeverity"
+          },
+          "schema_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "specific_users_allowlist": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "trigger_permission": {
+            "$ref": "#/components/schemas/TriggerPermission"
+          },
+          "trigger_preference": {
+            "$ref": "#/components/schemas/TriggerPreference"
+          }
+        }
+      },
+      "GooseBotPrefsRequest": {
+        "type": "object",
+        "required": [
+          "prefs"
+        ],
+        "properties": {
+          "prefs": {
+            "$ref": "#/components/schemas/GooseBotPrefs"
+          }
+        }
+      },
+      "GooseBotPrefsResponse": {
+        "type": "object",
+        "required": [
+          "prefs",
+          "switchboard_synced"
+        ],
+        "properties": {
+          "prefs": {
+            "$ref": "#/components/schemas/GooseBotPrefs"
+          },
+          "switchboard_error": {
+            "type": "string",
+            "nullable": true
+          },
+          "switchboard_synced": {
+            "type": "boolean"
+          }
+        }
+      },
+      "GooseBotRepo": {
+        "type": "object",
+        "required": [
+          "id",
+          "full_name",
+          "name",
+          "owner"
+        ],
+        "properties": {
+          "archived": {
+            "type": "boolean"
+          },
+          "default_branch": {
+            "type": "string"
+          },
+          "full_name": {
+            "type": "string"
+          },
+          "html_url": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "visibility": {
+            "$ref": "#/components/schemas/RepoVisibility"
+          }
+        }
+      },
+      "GooseBotReposResponse": {
+        "type": "object",
+        "required": [
+          "total_count",
+          "repos"
+        ],
+        "properties": {
+          "repos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GooseBotRepo"
+            }
+          },
+          "total_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "GooseBotReviewRequest": {
+        "type": "object",
+        "required": [
+          "github_token",
+          "repo",
+          "pr_number",
+          "head_sha",
+          "pr_url"
+        ],
+        "properties": {
+          "check_run_id": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "minimum": 0
+          },
+          "comment_id": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "minimum": 0
+          },
+          "github_token": {
+            "type": "string"
+          },
+          "head_sha": {
+            "type": "string"
+          },
+          "pr_number": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pr_url": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          }
+        }
+      },
+      "GooseBotReviewResponse": {
+        "type": "object",
+        "required": [
+          "accepted"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          }
+        }
+      },
+      "GooseBotSetupResponse": {
+        "type": "object",
+        "required": [
+          "installation_id"
+        ],
+        "properties": {
+          "installation_id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "GooseBotStatusResponse": {
+        "type": "object",
+        "properties": {
+          "installation_id": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "minimum": 0
+          }
+        }
+      },
       "GooseMode": {
         "type": "string",
         "enum": [
@@ -7759,6 +8301,15 @@
           }
         }
       },
+      "RepoVisibility": {
+        "type": "string",
+        "enum": [
+          "public",
+          "private",
+          "internal",
+          "unknown"
+        ]
+      },
       "ResourceContents": {
         "anyOf": [
           {
@@ -7929,6 +8480,30 @@
           }
         }
       },
+      "ReviewModelChoice": {
+        "type": "string",
+        "enum": [
+          "default",
+          "custom"
+        ]
+      },
+      "ReviewOutputStyle": {
+        "type": "string",
+        "enum": [
+          "inline",
+          "summary",
+          "both"
+        ]
+      },
+      "ReviewSeverity": {
+        "type": "string",
+        "enum": [
+          "low",
+          "medium",
+          "high",
+          "critical"
+        ]
+      },
       "Role": {
         "oneOf": [
           {
@@ -7944,6 +8519,41 @@
             ]
           }
         ]
+      },
+      "RoutingPrefs": {
+        "type": "object",
+        "required": [
+          "schema_version",
+          "auto_review_on_pr_open",
+          "trigger_preference",
+          "trigger_permission",
+          "allow_act_on_issues"
+        ],
+        "properties": {
+          "allow_act_on_issues": {
+            "type": "boolean"
+          },
+          "auto_review_on_pr_open": {
+            "type": "boolean"
+          },
+          "schema_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "specific_users_allowlist": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "trigger_permission": {
+            "$ref": "#/components/schemas/TriggerPermission"
+          },
+          "trigger_preference": {
+            "$ref": "#/components/schemas/TriggerPreference"
+          }
+        }
       },
       "RunNowResponse": {
         "type": "object",
@@ -9188,6 +9798,22 @@
             "description": "Transcribed text from the audio"
           }
         }
+      },
+      "TriggerPermission": {
+        "type": "string",
+        "enum": [
+          "anyone",
+          "write-access",
+          "specific-users"
+        ]
+      },
+      "TriggerPreference": {
+        "type": "string",
+        "enum": [
+          "pr-open",
+          "on-every-push",
+          "manual-only"
+        ]
       },
       "TunnelInfo": {
         "type": "object",
