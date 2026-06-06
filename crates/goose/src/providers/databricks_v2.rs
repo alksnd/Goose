@@ -57,6 +57,10 @@ pub struct DatabricksV2Provider {
     name: String,
     #[serde(skip)]
     token_cache: Arc<Mutex<Option<String>>>,
+    #[serde(skip)]
+    session_storage: Mutex<Arc<crate::session::session_manager::SessionStorage>>,
+    #[serde(skip)]
+    format_options: anthropic::AnthropicFormatOptions,
 }
 
 impl DatabricksV2Provider {
@@ -128,6 +132,8 @@ impl DatabricksV2Provider {
             retry_config,
             name: DATABRICKS_V2_PROVIDER_NAME.to_string(),
             token_cache,
+            session_storage: Mutex::new(crate::session::session_manager::SessionManager::global_storage()),
+            format_options: anthropic::AnthropicFormatOptions::default(),
         })
     }
 
@@ -287,7 +293,14 @@ impl DatabricksV2Provider {
         messages: &[Message],
         tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
-        let mut payload = anthropic::create_request(model_config, system, messages, tools)?;
+        let storage = self.session_storage.lock().unwrap().clone();
+        let is_subagent = storage.is_subagent_session(session_id).await;
+        let options = anthropic::AnthropicFormatOptions {
+            skip_cache_control: is_subagent,
+            ..self.format_options
+        };
+        let mut payload =
+            anthropic::create_request_with_options(model_config, system, messages, tools, options)?;
         payload["stream"] = Value::Bool(true);
         let mut log = RequestLog::start(model_config, &payload)?;
 
@@ -360,6 +373,13 @@ impl ProviderDef for DatabricksV2Provider {
 impl Provider for DatabricksV2Provider {
     fn get_name(&self) -> &str {
         &self.name
+    }
+
+    fn inject_session_storage(
+        &self,
+        storage: std::sync::Arc<crate::session::session_manager::SessionStorage>,
+    ) {
+        *self.session_storage.lock().unwrap() = storage;
     }
 
     fn retry_config(&self) -> RetryConfig {

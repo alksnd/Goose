@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use super::api_client::{ApiClient, AuthMethod};
 use super::base::{
@@ -16,6 +17,7 @@ use super::retry::ProviderRetry;
 use super::utils::{get_model, ImageFormat, RequestLog};
 use crate::conversation::message::Message;
 use crate::model::ModelConfig;
+use crate::session::session_manager::{SessionManager, SessionStorage};
 use rmcp::model::Tool;
 
 const LITELLM_PROVIDER_NAME: &str = "litellm";
@@ -32,6 +34,8 @@ pub struct LiteLLMProvider {
     name: String,
     #[serde(skip)]
     cached_model_info: tokio::sync::OnceCell<Vec<ModelInfo>>,
+    #[serde(skip)]
+    session_storage: Mutex<Arc<SessionStorage>>,
 }
 
 impl LiteLLMProvider {
@@ -80,6 +84,7 @@ impl LiteLLMProvider {
             model,
             name: LITELLM_PROVIDER_NAME.to_string(),
             cached_model_info: tokio::sync::OnceCell::new(),
+            session_storage: Mutex::new(SessionManager::global_storage()),
         })
     }
 
@@ -193,6 +198,10 @@ impl Provider for LiteLLMProvider {
         &self.name
     }
 
+    fn inject_session_storage(&self, storage: Arc<SessionStorage>) {
+        *self.session_storage.lock().unwrap() = storage;
+    }
+
     fn get_model_config(&self) -> ModelConfig {
         let mut config = self.model.clone();
         // The cache is populated lazily by the first stream() call (via
@@ -234,7 +243,14 @@ impl Provider for LiteLLMProvider {
             false,
         )?;
 
-        if self.supports_cache_control().await {
+        let is_subagent = self
+            .session_storage
+            .lock()
+            .unwrap()
+            .clone()
+            .is_subagent_session(session_id.unwrap_or(""))
+            .await;
+        if self.supports_cache_control().await && !is_subagent {
             payload = update_request_for_cache_control(&payload);
         }
 

@@ -5,6 +5,7 @@ use futures::TryStreamExt;
 use reqwest::StatusCode;
 use serde_json::Value;
 use std::io;
+use std::sync::{Arc, Mutex};
 use tokio::pin;
 use tokio_util::io::StreamReader;
 
@@ -23,8 +24,9 @@ use crate::config::declarative_providers::DeclarativeProviderConfig;
 use crate::conversation::message::Message;
 use crate::model::ModelConfig;
 use crate::providers::utils::RequestLog;
+use crate::session::session_manager::{SessionManager, SessionStorage};
 use futures::future::BoxFuture;
-use rmcp::model::Tool;
+use rmcp::model::{Role, Tool};
 
 const ANTHROPIC_PROVIDER_NAME: &str = "anthropic";
 pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-sonnet-4-5";
@@ -62,6 +64,8 @@ pub struct AnthropicProvider {
     skip_canonical_filtering: bool,
     #[serde(skip)]
     format_options: AnthropicFormatOptions,
+    #[serde(skip)]
+    session_storage: Mutex<Arc<SessionStorage>>,
 }
 
 impl AnthropicProvider {
@@ -91,6 +95,7 @@ impl AnthropicProvider {
             dynamic_models: None,
             skip_canonical_filtering: false,
             format_options: AnthropicFormatOptions::default(),
+            session_storage: Mutex::new(SessionManager::global_storage()),
         })
     }
 
@@ -167,6 +172,7 @@ impl AnthropicProvider {
             dynamic_models: config.dynamic_models,
             skip_canonical_filtering: config.skip_canonical_filtering,
             format_options,
+            session_storage: Mutex::new(SessionManager::global_storage()),
         })
     }
 
@@ -174,6 +180,7 @@ impl AnthropicProvider {
         AnthropicFormatOptions {
             preserve_unsigned_thinking: preserves_thinking,
             preserve_thinking_context: preserves_thinking,
+            skip_cache_control: false,
         }
     }
 
@@ -303,6 +310,10 @@ impl Provider for AnthropicProvider {
         &self.name
     }
 
+    fn inject_session_storage(&self, storage: Arc<SessionStorage>) {
+        *self.session_storage.lock().unwrap() = storage;
+    }
+
     fn skip_canonical_filtering(&self) -> bool {
         self.skip_canonical_filtering
     }
@@ -341,12 +352,19 @@ impl Provider for AnthropicProvider {
         messages: &[Message],
         tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
+        let storage = self.session_storage.lock().unwrap().clone();
+        let is_subagent = storage.is_subagent_session(session_id).await;
+        let is_first_turn = !messages.iter().any(|m| m.role == Role::Assistant);
+        let options = AnthropicFormatOptions {
+            skip_cache_control: is_subagent && is_first_turn,
+            ..self.format_options
+        };
         let mut payload = create_request_with_options(
             model_config,
             system,
             messages,
             tools,
-            self.format_options,
+            options,
         )?;
         payload
             .as_object_mut()
@@ -415,6 +433,7 @@ mod tests {
             dynamic_models,
             skip_canonical_filtering: false,
             format_options: AnthropicFormatOptions::default(),
+            session_storage: Mutex::new(SessionManager::global_storage()),
         }
     }
 

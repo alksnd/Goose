@@ -89,6 +89,8 @@ pub struct DatabricksProvider {
     token_cache: Arc<Mutex<Option<String>>>,
     #[serde(skip)]
     instance_id: Option<String>,
+    #[serde(skip)]
+    session_storage: Mutex<Arc<crate::session::session_manager::SessionStorage>>,
 }
 
 impl DatabricksProvider {
@@ -148,6 +150,7 @@ impl DatabricksProvider {
             name: DATABRICKS_PROVIDER_NAME.to_string(),
             token_cache,
             instance_id: Self::resolve_instance_id(),
+            session_storage: Mutex::new(crate::session::session_manager::SessionManager::global_storage()),
         };
         provider.model =
             model.with_fast(DATABRICKS_DEFAULT_FAST_MODEL, DATABRICKS_PROVIDER_NAME)?;
@@ -217,6 +220,7 @@ impl DatabricksProvider {
             name: DATABRICKS_PROVIDER_NAME.to_string(),
             token_cache,
             instance_id: Self::resolve_instance_id(),
+            session_storage: Mutex::new(crate::session::session_manager::SessionManager::global_storage()),
         })
     }
 
@@ -563,6 +567,13 @@ impl Provider for DatabricksProvider {
         &self.name
     }
 
+    fn inject_session_storage(
+        &self,
+        storage: std::sync::Arc<crate::session::session_manager::SessionStorage>,
+    ) {
+        *self.session_storage.lock().unwrap() = storage;
+    }
+
     fn retry_config(&self) -> RetryConfig {
         self.retry_config.clone()
     }
@@ -666,12 +677,15 @@ impl Provider for DatabricksProvider {
                 model_config
             };
 
+            let storage = self.session_storage.lock().unwrap().clone();
+            let is_subagent = storage.is_subagent_session(session_id).await;
             let mut payload = create_request(
                 request_model_config,
                 system,
                 messages,
                 tools,
                 &self.image_format,
+                is_subagent,
             )?;
             payload
                 .as_object_mut()
@@ -892,6 +906,9 @@ mod tests {
             name: "databricks".into(),
             token_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
             instance_id: None,
+            session_storage: std::sync::Mutex::new(
+                crate::session::session_manager::SessionManager::global_storage(),
+            ),
         }
     }
 
