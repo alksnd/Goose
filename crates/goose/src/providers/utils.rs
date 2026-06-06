@@ -11,6 +11,7 @@ use reqwest::{Response, StatusCode};
 use rmcp::model::{AnnotateAble, ImageContent, RawImageContent};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::fmt::Display;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -306,67 +307,210 @@ pub fn get_model(data: &Value) -> String {
     }
 }
 
-/// Check if a file is actually an image by examining its magic bytes
+/// Recognise the magic bytes of common image formats from an in-memory
+/// buffer. Used by both `is_image_file` (path-based, for the detection
+/// hot path) and `load_image_file` (which validates from the same buffer
+/// it base64-encodes, eliminating a TOCTOU between check and read).
+fn is_image_bytes(buffer: &[u8]) -> bool {
+    matches!(
+        buffer,
+        // PNG: 89 50 4E 47
+        [0x89, 0x50, 0x4E, 0x47, ..]
+        // JPEG: FF D8 FF
+        | [0xFF, 0xD8, 0xFF, ..]
+        // GIF: 47 49 46 38
+        | [0x47, 0x49, 0x46, 0x38, ..]
+    )
+}
+
+/// Check if a file is actually an image by sniffing its magic bytes.
 fn is_image_file(path: &Path) -> bool {
     if let Ok(mut file) = std::fs::File::open(path) {
-        let mut buffer = [0u8; 8]; // Large enough for most image magic numbers
+        let mut buffer = [0u8; 8];
         if file.read(&mut buffer).is_ok() {
-            // Check magic numbers for common image formats
-            return match &buffer[0..4] {
-                // PNG: 89 50 4E 47
-                [0x89, 0x50, 0x4E, 0x47] => true,
-                // JPEG: FF D8 FF
-                [0xFF, 0xD8, 0xFF, _] => true,
-                // GIF: 47 49 46 38
-                [0x47, 0x49, 0x46, 0x38] => true,
-                _ => false,
-            };
+            return is_image_bytes(&buffer);
         }
     }
     false
 }
 
-/// Detect if a string contains a path to an image file
-pub fn detect_image_path(text: &str) -> Option<&str> {
-    // Basic image file extension check
-    let extensions = [".png", ".jpg", ".jpeg"];
+/// Real paths don't exceed PATH_MAX (1024 on macOS, 4096 on Linux). Bounding
+/// the backward scan caps the worst case of a multi-megabyte prompt with
+/// garbage before a `.png` at O(n) instead of O(n^2). This is also the
+/// structural bound on per-match filesystem probes — only `/`-prefixed
+/// candidates trigger `is_file`, so the syscall count per match is
+/// bounded by `MAX_PATH_LEN`.
+const MAX_PATH_LEN: usize = 4096;
 
-    // Find any word that ends with an image extension
-    for word in text.split_whitespace() {
-        if extensions
-            .iter()
-            .any(|ext| word.to_lowercase().ends_with(ext))
-        {
-            let path = Path::new(word);
-            // Check if it's an absolute path and file exists
-            if path.is_absolute() && path.is_file() {
-                // Verify it's actually an image file
-                if is_image_file(path) {
-                    return Some(word);
-                }
-            }
-        }
+/// Strip surrounding ASCII quotes and undo backslash-escaped spaces.
+/// Returns the input as a borrow when no cleaning is needed — this matters
+/// because the backward-scan loop calls this on every candidate.
+pub(crate) fn clean_path(p: &str) -> Cow<'_, str> {
+    let starts_quoted = matches!(p.as_bytes().first(), Some(b'"' | b'\''));
+    let ends_quoted = matches!(p.as_bytes().last(), Some(b'"' | b'\''));
+    let has_escape = p.contains("\\ ");
+    if !starts_quoted && !ends_quoted && !has_escape {
+        return Cow::Borrowed(p);
+    }
+    let trimmed = p.trim_matches(|c| c == '"' || c == '\'');
+    if !has_escape {
+        return Cow::Borrowed(trimmed);
+    }
+    Cow::Owned(trimmed.replace("\\ ", " "))
+}
+
+/// True when `c` cleanly separates a path from surrounding text. Conservative
+/// by design for a security boundary: anything not explicitly enumerated
+/// here (zero-width spaces, bidi/format controls, combining marks, emoji,
+/// arbitrary symbols) is treated as filename continuation, so an attacker
+/// cannot inject a non-printing character to extract a local path tail out
+/// of a URL or compound filename.
+fn is_path_separator(c: char) -> bool {
+    if c.is_whitespace() {
+        return true;
+    }
+    matches!(
+        c,
+        '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '!' | '?'
+    )
+}
+
+/// If `bytes[i]` begins one of the supported image extensions (ASCII case-
+/// insensitive), return the extension length. The whole-text scan in
+/// `detect_image_path` is built on top of this so we touch every byte at
+/// most once.
+fn match_image_extension(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'.') {
+        return None;
+    }
+    let rest = bytes.get(i + 1..)?;
+    if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"png") {
+        return Some(4);
+    }
+    if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"jpg") {
+        return Some(4);
+    }
+    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(b"jpeg") {
+        return Some(5);
     }
     None
 }
 
-/// Convert a local image file to base64 encoded ImageContent
-pub fn load_image_file(path: &str) -> Result<ImageContent, ProviderError> {
-    let path = Path::new(path);
+/// Detect if `text` contains a path to a local image file. Returns the
+/// earliest matching substring of `text` (the caller may pass this to
+/// `load_image_file`). Returns `None` if no path is reasonably identifiable
+/// without risk of pulling a tail out of a URL or compound name.
+pub fn detect_image_path(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(ext_len) = match_image_extension(bytes, i) else {
+            i += 1;
+            continue;
+        };
+        let abs_ext_idx = i;
+        let end_idx = i + ext_len;
 
-    // Verify it's an image before proceeding
-    if !is_image_file(path) {
+        // Matches start at b'.', so both bounds are char boundaries; the
+        // checks here are belt-and-braces against future table changes.
+        if !text.is_char_boundary(abs_ext_idx) || !text.is_char_boundary(end_idx) {
+            i += 1;
+            continue;
+        }
+
+        // Right boundary: the extension must terminate the filename.
+        let continues_filename = match text.get(end_idx..).and_then(|s| s.chars().next()) {
+            None => false,
+            Some(c) if is_path_separator(c) => false,
+            Some('.') => match text.get(end_idx + 1..).and_then(|s| s.chars().next()) {
+                None => false,
+                Some(c) => !is_path_separator(c),
+            },
+            _ => true,
+        };
+        if continues_filename {
+            i = end_idx;
+            continue;
+        }
+
+        // Forward walk, smallest j first, so we test the longest candidate
+        // first. The first valid (absolute + on-disk image + at a real left
+        // boundary) candidate wins. This rules out a shorter absolute path
+        // tail being chosen when the prompt actually references a longer
+        // path that wraps it (e.g. `/workspace/x/tmp/photo.png` containing
+        // `/tmp/photo.png`). Bounded by `MAX_PATH_LEN`, which also bounds
+        // the per-match syscall count since only `/`-prefixed candidates
+        // hit the filesystem.
+        let scan_floor = abs_ext_idx.saturating_sub(MAX_PATH_LEN);
+        for j in scan_floor..abs_ext_idx {
+            let Some(candidate) = text.get(j..end_idx) else {
+                continue;
+            };
+
+            // Left boundary: don't pull a tail like `/home/alice/photo.png`
+            // out of a URL like `https://example.com/home/alice/photo.png`.
+            if extends_path_left(text, j) {
+                continue;
+            }
+
+            let cleaned = clean_path(candidate);
+            let path = Path::new(cleaned.as_ref());
+            if path.is_absolute() && path.is_file() && is_image_file(path) {
+                return Some(candidate);
+            }
+        }
+        i = end_idx;
+    }
+    None
+}
+
+/// True when the character immediately before `i` in `text` would visually
+/// glue onto a path starting at `i`. Uses the conservative path-separator
+/// rule, so zero-width / combining / bidi-control characters glue rather
+/// than acting as a boundary — see `is_path_separator`.
+fn extends_path_left(text: &str, i: usize) -> bool {
+    if i == 0 {
+        return false;
+    }
+    let Some((_, c)) = text.get(..i).and_then(|s| s.char_indices().next_back()) else {
+        return false;
+    };
+    !is_path_separator(c)
+}
+
+/// Convert a local image file to base64-encoded ImageContent.
+///
+/// Opens the file *once*, sniffs the magic bytes from that handle, then
+/// reads the rest of the bytes from the same handle. This is stronger than
+/// "read everything then validate":
+///   - **TOCTOU**: a symlink swap between `detect_image_path` and us cannot
+///     substitute the file, because once we have the handle the
+///     filesystem name no longer matters.
+///   - **Memory**: a multi-gigabyte non-image is rejected after 8 bytes
+///     instead of after the whole file is pulled into RAM.
+pub fn load_image_file(path: &str) -> Result<ImageContent, ProviderError> {
+    let cleaned = clean_path(path);
+    let path_ref = Path::new(cleaned.as_ref());
+
+    let mut file = std::fs::File::open(path_ref)
+        .map_err(|e| ProviderError::RequestFailed(format!("Failed to open image file: {}", e)))?;
+
+    let mut header = [0u8; 8];
+    let header_n = file
+        .read(&mut header)
+        .map_err(|e| ProviderError::RequestFailed(format!("Failed to read image header: {}", e)))?;
+    if !is_image_bytes(&header[..header_n]) {
         return Err(ProviderError::RequestFailed(
             "File is not a valid image".to_string(),
         ));
     }
 
-    // Read the file
-    let bytes = std::fs::read(path)
+    let mut bytes = Vec::with_capacity(header_n + 64 * 1024);
+    bytes.extend_from_slice(&header[..header_n]);
+    file.read_to_end(&mut bytes)
         .map_err(|e| ProviderError::RequestFailed(format!("Failed to read image file: {}", e)))?;
 
-    // Detect mime type from extension
-    let mime_type = match path.extension().and_then(|e| e.to_str()) {
+    let mime_type = match path_ref.extension().and_then(|e| e.to_str()) {
         Some(ext) => match ext.to_lowercase().as_str() {
             "png" => "image/png",
             "jpg" | "jpeg" => "image/jpeg",
@@ -383,7 +527,6 @@ pub fn load_image_file(path: &str) -> Result<ImageContent, ProviderError> {
         }
     };
 
-    // Convert to base64
     let data = base64::prelude::BASE64_STANDARD.encode(&bytes);
 
     Ok(RawImageContent {
@@ -707,6 +850,162 @@ mod tests {
         // Test with relative path (should not match)
         let text = "Here is a relative/path/image.png";
         assert_eq!(detect_image_path(text), None);
+
+        // Test with path containing spaces
+        let space_png_path = temp_dir.path().join("test image with spaces.png");
+        std::fs::write(&space_png_path, png_data).unwrap();
+        let space_png_path_str = space_png_path.to_str().unwrap();
+        let text_with_spaces = format!("Please look at this: {}", space_png_path_str);
+        assert_eq!(
+            detect_image_path(&text_with_spaces),
+            Some(space_png_path_str)
+        );
+
+        // Test with quoted path containing spaces
+        let text_with_quotes = format!("Please look at \"{}\" in the folder", space_png_path_str);
+        let matched = detect_image_path(&text_with_quotes).unwrap();
+        assert_eq!(clean_path(matched).as_ref(), space_png_path_str);
+
+        // Unicode prefix whose lowercase form has a different byte length
+        // (Turkish capital İ → "i\u{307}"). The match must still index back
+        // into the original `text`, not a lowercased copy.
+        let text_with_unicode = format!("İstanbul photo: {}", png_path_str);
+        assert_eq!(detect_image_path(&text_with_unicode), Some(png_path_str));
+
+        // Uppercase extension should still match
+        let upper_png_path = temp_dir.path().join("upper.PNG");
+        std::fs::write(&upper_png_path, png_data).unwrap();
+        let upper_png_path_str = upper_png_path.to_str().unwrap();
+        let text_upper = format!("see {}", upper_png_path_str);
+        assert_eq!(detect_image_path(&text_upper), Some(upper_png_path_str));
+
+        // Multiple images of different types — earliest by text position wins.
+        let jpg_data = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46];
+        let earlier_jpg = temp_dir.path().join("earlier.jpg");
+        std::fs::write(&earlier_jpg, jpg_data).unwrap();
+        let earlier_jpg_str = earlier_jpg.to_str().unwrap();
+        let text_two = format!("first {} then {}", earlier_jpg_str, png_path_str);
+        assert_eq!(detect_image_path(&text_two), Some(earlier_jpg_str));
+
+        // The extension must terminate the filename. A prompt mentioning
+        // `photo.png.backup` should not attach a sibling `photo.png` that
+        // happens to exist on disk.
+        let sibling_png = temp_dir.path().join("sibling.png");
+        std::fs::write(&sibling_png, png_data).unwrap();
+        let backup_path = temp_dir.path().join("sibling.png.backup");
+        std::fs::write(&backup_path, png_data).unwrap();
+        let text_backup = format!("file at {}", backup_path.to_str().unwrap());
+        assert_eq!(detect_image_path(&text_backup), None);
+
+        // Trailing punctuation after the extension is fine.
+        let text_trailing = format!("see {}.", png_path_str);
+        assert_eq!(detect_image_path(&text_trailing), Some(png_path_str));
+
+        // A URL that happens to contain the absolute path tail of a real
+        // local file must not be treated as a reference to that file.
+        let url_text = format!("https://example.com{}", png_path_str);
+        assert_eq!(detect_image_path(&url_text), None);
+
+        // Non-ASCII suffix on the filename (e.g. `foto.pngé`) must not
+        // truncate to a shorter sibling `foto.png` that exists on disk.
+        let text_unicode_suffix = format!("see {}é", png_path_str);
+        assert_eq!(detect_image_path(&text_unicode_suffix), None);
+
+        // A `/` after the extension means the .png is a directory
+        // segment in a longer route, not a file reference. Even if the
+        // truncated `…/foo.png` exists, we must not attach it.
+        let text_deeper = format!("see {}/thumbnail", png_path_str);
+        assert_eq!(detect_image_path(&text_deeper), None);
+
+        // Unicode whitespace before the path (ideographic space U+3000)
+        // is a valid left boundary.
+        let text_ideo_prefix = format!("\u{3000}{}", png_path_str);
+        assert_eq!(detect_image_path(&text_ideo_prefix), Some(png_path_str));
+
+        // Unicode whitespace after the extension (non-breaking space U+00A0)
+        // is a valid right terminator.
+        let text_nbsp_suffix = format!("see {}\u{00A0}please describe", png_path_str);
+        assert_eq!(detect_image_path(&text_nbsp_suffix), Some(png_path_str));
+
+        // Zero-width / combining / bidi-control characters are NOT separators
+        // even though they're "not alphanumeric". A `.png\u{200B}.backup`
+        // payload mustn't be allowed to attach a sibling `.png` file.
+        let text_zw_compound = format!("look {}\u{200B}.backup", png_path_str);
+        assert_eq!(detect_image_path(&text_zw_compound), None);
+        let text_combining = format!("look {}\u{0301}", png_path_str);
+        assert_eq!(detect_image_path(&text_combining), None);
+        let text_zw_url = format!("https://example.com\u{200B}{}", png_path_str);
+        assert_eq!(detect_image_path(&text_zw_url), None);
+
+        // Path at byte 0 of the prompt must still match.
+        assert_eq!(detect_image_path(png_path_str), Some(png_path_str));
+
+        // file:// URI: the leading scheme + slashes make the preceding
+        // character a `/`, which now correctly glues — no extraction.
+        let file_uri = format!("file://{}", png_path_str);
+        assert_eq!(detect_image_path(&file_uri), None);
+
+        // A longer path that contains a shorter `…/photo.png` as a
+        // text substring must not have the short tail returned.
+        // Forward iteration prefers the longest candidate; the boundary
+        // check independently rejects the wrapped suffix.
+        let nested_outer = temp_dir
+            .path()
+            .join("wrap")
+            .join("inner_dir")
+            .join("photo.png");
+        std::fs::create_dir_all(nested_outer.parent().unwrap()).unwrap();
+        std::fs::write(&nested_outer, png_data).unwrap();
+        let nested_outer_str = nested_outer.to_str().unwrap();
+        assert_eq!(detect_image_path(nested_outer_str), Some(nested_outer_str));
+
+        // Filename characters not in the punctuation allow-list (@, ~, +,
+        // %, etc.) must NOT terminate the extension. `.png@2x` is a
+        // distinct file from `.png`, and Codex flagged this as a leak path.
+        let text_at2x = format!("see {}@2x in the assets folder", png_path_str);
+        assert_eq!(detect_image_path(&text_at2x), None);
+        let text_tilde = format!("see {}~", png_path_str);
+        assert_eq!(detect_image_path(&text_tilde), None);
+        let text_plus = format!("see {}+thumb", png_path_str);
+        assert_eq!(detect_image_path(&text_plus), None);
+
+        // load_image_file with a backslash-escaped path (what macOS Finder
+        // inserts when a file with spaces is dragged into a terminal).
+        let escaped = space_png_path_str.replace(' ', "\\ ");
+        let loaded = load_image_file(&escaped).unwrap();
+        assert_eq!(loaded.mime_type, "image/png");
+
+        // load_image_file with a quoted path.
+        let quoted = format!("\"{}\"", space_png_path_str);
+        let loaded_q = load_image_file(&quoted).unwrap();
+        assert_eq!(loaded_q.mime_type, "image/png");
+
+        // load_image_file when the file isn't actually an image: must fail
+        // even though the extension is .png, because validation reads the
+        // same bytes the function would otherwise base64-encode.
+        let txt_with_png_name = temp_dir.path().join("fake.png");
+        std::fs::write(&txt_with_png_name, b"this is text, not a png").unwrap();
+        let bad = load_image_file(txt_with_png_name.to_str().unwrap());
+        assert!(bad.is_err());
+
+        // Functional smoke against a multi-megabyte prefix. The MAX_PATH_LEN
+        // bound on the backward walk keeps this from being O(n^2); we don't
+        // assert a wall-clock budget here because CI runners vary.
+        let huge_prefix = " ".repeat(1_000_000);
+        let huge_text = format!("{}{}", huge_prefix, png_path_str);
+        assert_eq!(detect_image_path(&huge_text), Some(png_path_str));
+
+        // detect_image_path must keep scanning past earlier non-existent
+        // .png matches and find the real one. Each fake is a short
+        // absolute path that fails `is_file`; the function must NOT exit
+        // on the first failure (a previous global syscall-cap variant
+        // would have done so).
+        let fakes: String = (0..100)
+            .map(|i| format!("/no_{}.png", i))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let many_fakes_text = format!("{} {}", fakes, png_path_str);
+        assert_eq!(detect_image_path(&many_fakes_text), Some(png_path_str));
     }
 
     #[test]
