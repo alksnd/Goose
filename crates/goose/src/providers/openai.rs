@@ -264,7 +264,7 @@ impl OpenAiProvider {
             api_client = api_client.with_headers(header_map)?;
         }
 
-        Ok(Self {
+        let provider = Self {
             api_client,
             base_path,
             organization,
@@ -277,7 +277,50 @@ impl OpenAiProvider {
             dynamic_models: None,
             skip_canonical_filtering: false,
             preserve_thinking_context: !is_openai,
-        })
+        };
+
+        // When no context limit is otherwise known, read meta.n_ctx from the server's
+        // /v1/models response and use it. llama.cpp and Ollama report the actual
+        // allocated context window there, which fixes auto-compaction for local servers
+        // that would otherwise fall back to DEFAULT_CONTEXT_LIMIT (128k).
+        //
+        // We only fill when `context_limit` is still `None`, mirroring how
+        // `with_canonical_limits` fills derived limits. This deliberately preserves any
+        // already-set value, which by provider-construction time may be an explicit
+        // override from GOOSE_CONTEXT_LIMIT, an ACP/server per-session
+        // `with_context_limit`, or a `GOOSE_PREDEFINED_MODELS` entry — all of which a
+        // user set on purpose to cap compaction or correct an inaccurate meta.n_ctx.
+        // Those sources are indistinguishable from a registry default on the
+        // ModelConfig itself, so the safe choice is to never overwrite an existing
+        // value. Fails silently for hosts that don't expose meta.n_ctx (e.g. OpenAI).
+        //
+        // The probe is bounded by a short timeout so it can never stall provider
+        // construction. The shared ApiClient uses OPENAI_TIMEOUT (default 600s), which
+        // would otherwise block Goose startup / model switching for up to 10 minutes if
+        // the endpoint is reachable but /v1/models hangs. On timeout we silently fall
+        // back to the previous behavior (DEFAULT_CONTEXT_LIMIT).
+        const N_CTX_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        let provider = if provider.model.context_limit.is_none() {
+            let model_name = provider.model.model_name.clone();
+            let n_ctx = tokio::time::timeout(
+                N_CTX_PROBE_TIMEOUT,
+                provider.fetch_n_ctx_from_api(&model_name),
+            )
+            .await
+            .ok()
+            .flatten();
+            if let Some(n_ctx) = n_ctx {
+                let mut p = provider;
+                p.model.context_limit = Some(n_ctx);
+                p
+            } else {
+                provider
+            }
+        } else {
+            provider
+        };
+
+        Ok(provider)
     }
 
     #[doc(hidden)]
@@ -609,6 +652,45 @@ impl OpenAiProvider {
             .collect();
         models.sort();
         Ok(models)
+    }
+
+    /// Read `meta.n_ctx` from the `/v1/models` response for the given model name.
+    /// llama.cpp and Ollama include this non-standard field with the actual allocated
+    /// context window size. Returns `None` if the field is absent (e.g. real OpenAI).
+    async fn fetch_n_ctx_from_api(&self, model_name: &str) -> Option<usize> {
+        let models_path =
+            Self::map_base_path(&self.base_path, "models", OPEN_AI_DEFAULT_MODELS_PATH);
+        let response = self
+            .api_client
+            .request(None, &models_path)
+            .response_get()
+            .await
+            .ok()?;
+        let json = handle_response_openai_compat(response).await.ok()?;
+        let data = json.get("data")?.as_array()?;
+        for entry in data {
+            let Some(id) = entry.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if id == model_name {
+                return entry
+                    .get("meta")
+                    .and_then(|m| m.get("n_ctx"))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize);
+            }
+        }
+        // No entry matched by id. For single-model servers without --alias, llama.cpp
+        // reports the loaded model file path as id rather than the alias used by the
+        // client, so the loop above never matches. Fall back to the sole entry's n_ctx.
+        if data.len() == 1 {
+            return data[0]
+                .get("meta")
+                .and_then(|m| m.get("n_ctx"))
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+        }
+        None
     }
 }
 
