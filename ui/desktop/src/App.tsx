@@ -17,6 +17,7 @@ import AnnouncementModal from './components/AnnouncementModal';
 import TelemetryConsentPrompt from './components/TelemetryConsentPrompt';
 import OnboardingGuard from './components/onboarding/OnboardingGuard';
 import { createSession } from './sessions';
+import { listSessions, deleteSession } from './api';
 
 import { ChatType } from './types/chat';
 import Hub from './components/Hub';
@@ -419,6 +420,19 @@ export function AppInner() {
       console.error('Error sending reactReady:', error);
       setFatalError(`React ready notification failed: ${errorMessage(error, 'Unknown error')}`);
     }
+  }, []);
+
+  useEffect(() => {
+    listSessions()
+      .then(({ data }) => {
+        const phantom = (data?.sessions ?? []).filter(
+          (s) => s.message_count === 0 && !s.user_set_name && !s.recipe
+        );
+        for (const s of phantom) {
+          deleteSession({ path: { session_id: s.id } }).catch(() => {});
+        }
+      })
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
